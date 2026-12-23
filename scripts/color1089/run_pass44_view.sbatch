@@ -1,8 +1,8 @@
 #!/bin/bash
 #SBATCH -J p1089p44view
-#SBATCH -p mem-lg
+#SBATCH -p mem-big-st
 #SBATCH -N 1 -n 1 -c 8
-#SBATCH --mem=100G
+#SBATCH --mem=300G
 #SBATCH -t 04:00:00
 #SBATCH -o _runs/p1089p44view_%j.out
 source ~/env.sh; conda activate roman-mast-tools 2>/dev/null
