@@ -160,6 +160,14 @@ and drop out; what stays is on the detector. Groups of more than 100 px beyond
 - It writes no mask for more than `--max-frac` (5 %) of an SCA, and needs
   `--min-files` (3) exposures. `--max-files N` uses N evenly spaced exposures.
 - 1084 F158, 12 dithered exposures: 0.11 % of SCA 5 and 0.02 % of SCA 8 masked.
+- `--hot-sigma K` also masks **single** pixels more than K x the robust scatter
+  above the minimum image's median (hot pixels the DQ array misses; the group
+  rule above never catches scattered pixels). Off by default.
+- **Pick the exposures that show the defect.** The minimum keeps only what is
+  high in *every* exposure. A transient band (1084 WFI10, F106 plan 13 visit 001,
+  fading over an hour) disappears from a minimum over many visits: make the map
+  from that visit's exposures alone (a folder of symlinks as `--l2-dir`).
+- `--list` is ignored here: the command runs the full map.
 
 ## Options
 
