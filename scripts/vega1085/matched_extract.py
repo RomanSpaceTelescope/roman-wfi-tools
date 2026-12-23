@@ -44,7 +44,18 @@ from contrast import vega_per_um, PIX_SR
 warnings.filterwarnings('ignore')
 plt.rcParams.update({'font.family': 'serif', 'font.size': 10})
 
-CASES = [('F062', 'A'), ('F062', 'B'), ('F087', 'A'), ('F087', 'B'), ('F146', 'A'), ('F146', 'B')]
+from common import CASES_ALL as CASES, FC, WIDE, ylim_hi, fax, NC, NROW, grid_size, FILTERS
+XT = [0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 2.3]
+CW = 4                  # cases per row in the per-case figures
+
+
+def case_axes(n, h_ratios=(1, 1), w=4.2, h=4.0, **kw):
+    nb = -(-n // CW)
+    fig, ax = plt.subplots(2 * nb, min(CW, n), figsize=(w * min(CW, n), h * 2 * nb), squeeze=False,
+                           gridspec_kw={'height_ratios': list(h_ratios) * nb}, **kw)
+    for k in range(n, nb * CW):
+        ax[2 * (k // CW), k % CW].set_visible(False); ax[2 * (k // CW) + 1, k % CW].set_visible(False)
+    return fig, lambda r, j: ax[2 * (j // CW) + r, j % CW]
 SC = {'A': 'scale_60', 'B': 'scale_0'}
 D = np.arange(-20, 21, dtype=float)
 IN12, IN10 = np.abs(D) <= 12, np.abs(D) <= 10
@@ -282,7 +293,7 @@ def main():
         disp = (DJ[key]['full']['theta'], DJ[key]['full']['rho0'])
         lo, hi, piv = g.band(filt)
         T = load_traces(out, filt, feat, disp, PS)
-        width = 0.04 if filt == 'F146' else 0.02
+        width = 0.04 if filt in WIDE else 0.02
         cen, Pd = data_profiles(T, lo, hi, width)
         Psc, lref = scaled_profiles(cen, Pd, 0.5 * (lo + hi))
         st = stpsf_profiles(out, filt, feat)
@@ -394,37 +405,37 @@ def main():
 
 def plots(store, summary, figs):
     # ---- 1. profiles: data vs STPSF at the band ends, widths vs λ
-    fig, ax = plt.subplots(2, len(CASES), figsize=(4.0 * len(CASES), 8))
+    fig, A = case_axes(len(CASES))
     for j, (filt, feat) in enumerate(CASES):
         s = store[(filt, feat)]
         cen, Pd, st = s['cen'], s['Pd'], s['st']
         for idx, ls in ((0, '-'), (len(cen) - 1, '--')):
-            ax[0, j].plot(D, Pd[idx], c='#d83b3b', ls=ls, lw=1.4, label=f'data {cen[idx]:.2f} µm')
-            ax[0, j].plot(D, s['Pg'][idx], c='#8a3bd8', ls=ls, lw=1.2, label=f'data, glow removed {cen[idx]:.2f} µm')
+            A(0, j).plot(D, Pd[idx], c='#d83b3b', ls=ls, lw=1.4, label=f'data {cen[idx]:.2f} µm')
+            A(0, j).plot(D, s['Pg'][idx], c='#8a3bd8', ls=ls, lw=1.2, label=f'data, glow removed {cen[idx]:.2f} µm')
             if st:
                 Pt = interp_profile(st[0], st[1], np.array([cen[idx]]))[0]
-                ax[0, j].plot(D, Pt, c='#3b6fd8', ls=ls, lw=1.2, label=f'STPSF {cen[idx]:.2f} µm')
-        ax[0, j].set_yscale('log'); ax[0, j].set_ylim(1e-4, 0.6); ax[0, j].set_xlim(-14, 14)
-        ax[0, j].set_title(f'{filt} {feat}: profile across the arm', fontsize=10)
-        ax[0, j].set_xlabel('d (px)'); ax[0, j].legend(fontsize=7)
+                A(0, j).plot(D, Pt, c='#3b6fd8', ls=ls, lw=1.2, label=f'STPSF {cen[idx]:.2f} µm')
+        A(0, j).set_yscale('log'); A(0, j).set_ylim(1e-4, 0.6); A(0, j).set_xlim(-14, 14)
+        A(0, j).set_title(f'{filt} {feat}: profile across the arm', fontsize=10)
+        A(0, j).set_xlabel('d (px)'); A(0, j).legend(fontsize=7)
         fw, rms = width_stats(Pd)
-        ax[1, j].plot(cen, fw, 'o-', c='#d83b3b', label='data FWHM')
-        ax[1, j].plot(cen, rms, 's--', c='#d83b3b', mfc='none', label='data rms (±6 px)')
+        A(1, j).plot(cen, fw, 'o-', c='#d83b3b', label='data FWHM')
+        A(1, j).plot(cen, rms, 's--', c='#d83b3b', mfc='none', label='data rms (±6 px)')
         if st:
             Pt = interp_profile(st[0], st[1], cen)
             fwt, rmst = width_stats(Pt)
-            ax[1, j].plot(cen, fwt, 'o-', c='#3b6fd8', label='STPSF FWHM')
-            ax[1, j].plot(cen, rmst, 's--', c='#3b6fd8', mfc='none', label='STPSF rms (±6 px)')
-            ax2 = ax[1, j].twinx()
+            A(1, j).plot(cen, fwt, 'o-', c='#3b6fd8', label='STPSF FWHM')
+            A(1, j).plot(cen, rmst, 's--', c='#3b6fd8', mfc='none', label='STPSF rms (±6 px)')
+            ax2 = A(1, j).twinx()
             ax2.plot(st[0], st[2], c='0.4', lw=0.8); ax2.set_ylabel('STPSF fraction in ±12 px', fontsize=8, color='0.4')
-        ax[1, j].set_xlabel('λ (µm)'); ax[1, j].set_ylabel('px'); ax[1, j].legend(fontsize=7, loc='upper left')
-        ax[1, j].grid(alpha=0.3)
+        A(1, j).set_xlabel('λ (µm)'); A(1, j).set_ylabel('px'); A(1, j).legend(fontsize=7, loc='upper left')
+        A(1, j).grid(alpha=0.3)
     fig.suptitle('Cross-dispersion profile of the grating streaks: data (median of 72 traces) vs STPSF', y=0.995)
     plt.tight_layout(); plt.savefig(os.path.join(figs, 'matched_profiles.png'), dpi=110); plt.close()
     # ---- 2. methods ÷ box vs λ
-    fig, ax = plt.subplots(2, 3, figsize=(16, 8))
+    fig, ax = plt.subplots(2 * NROW, NC, figsize=grid_size(), squeeze=False)
     for k, (filt, feat) in enumerate(CASES):
-        a = ax['AB'.index(feat), ['F062', 'F087', 'F146'].index(filt)]
+        a = fax(ax, 'AB'.index(feat), FILTERS.index(filt))
         s = store[(filt, feat)]; grid = s['grid']; lo, hi, _ = g.band(filt)
         base = np.nanmedian(s['R']['box'], 0)
         for mth in METHODS:
@@ -438,23 +449,22 @@ def plots(store, summary, figs):
     plt.tight_layout(); plt.savefig(os.path.join(figs, 'matched_methods.png'), dpi=110); plt.close()
     # ---- 3. money: η(λ) per method
     fig, ax = plt.subplots(1, 2, figsize=(16, 6.5))
-    FC = {'F062': '#4060c0', 'F087': '#30a060', 'F146': '#c04040'}
     for (filt, feat), s in store.items():
         a = ax['AB'.index(feat)]; grid = s['grid']
         for mth, ls in (('old', ':'), ('box', '-'), ('mf_data', '-'), ('mf_stpsf', '--'), ('mf_glow', '-.')):
             e = np.nanmedian(s['eta'][mth], 0)
             a.plot(grid, e, c=FC[filt], ls=ls, lw={'box': 0.8, 'mf_data': 2.0}.get(mth, 1.2),
                    alpha=0.5 if mth == 'box' else 1,
-                   label=f'{filt} {MLAB[mth]}' if feat == 'A' or filt == 'F062' else None)
+                   label=f'{filt} {MLAB[mth]}' if feat == 'A' else None)
     for i, feat in enumerate('AB'):
         ax[i].set_xscale('log'); ax[i].set_yscale('log'); ax[i].grid(alpha=0.3, which='both')
-        ax[i].set_xticks([0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0]); ax[i].set_xticklabels(['0.5', '0.6', '0.8', '1.0', '1.2', '1.5', '2.0'])
+        ax[i].set_xticks(XT); ax[i].set_xticklabels([f'{x:g}' for x in XT])
         ax[i].set_xlabel('λ (µm)'); ax[i].set_ylabel('η(λ): fraction of Vega\'s light in one arm (total, STPSF aperture-corrected)')
         ax[i].set_title(f'feature {feat}: efficiency per extraction method')
     ax[0].legend(fontsize=6.5, ncol=1, loc='lower left')
     plt.tight_layout(); plt.savefig(os.path.join(figs, 'money_matched_eta.png'), dpi=120); plt.close()
     # ---- 4. normalised spectra vs CALSPEC, ratio per method
-    fig, ax = plt.subplots(2, len(CASES), figsize=(4.0 * len(CASES), 7.5), gridspec_kw={'height_ratios': [2, 1]}, sharex='col')
+    fig, A = case_axes(len(CASES), (2, 1), h=3.6)
     for j, (filt, feat) in enumerate(CASES):
         s = store[(filt, feat)]; grid = s['grid']; lo, hi, _ = g.band(filt)
         ib = (grid > lo + 0.015) & (grid < hi - 0.015)
@@ -462,15 +472,15 @@ def plots(store, summary, figs):
         for mth in METHODS:
             med = s['WM'][mth]
             sc = np.nansum(med[ib] * mod[ib]) / np.nansum(mod[ib] ** 2)
-            ax[0, j].plot(grid, med, c=MCOL[mth], lw=1, label=MLAB[mth] if j == 0 else None)
-            ax[1, j].plot(grid, med / (sc * mod), c=MCOL[mth], lw=1,
+            A(0, j).plot(grid, med, c=MCOL[mth], lw=1, label=MLAB[mth] if j == 0 else None)
+            A(1, j).plot(grid, med / (sc * mod), c=MCOL[mth], lw=1,
                           label=f'p = {summary[f"{filt}_{feat}"]["p_beyond_lambda^-2"][mth]:+.2f}')
         sc = 1.0
-        ax[0, j].plot(grid, mod / np.nanmedian(mod[ib]), 'm--', lw=1, label='CALSPEC × λ⁻¹ × T' if j == 0 else None)
-        ax[0, j].set_title(f'{filt} {feat}', fontsize=10); ax[0, j].set_ylim(-0.1, 2.6 if filt == 'F146' else 1.8)
-        ax[1, j].axhline(1, c='k', lw=0.5); ax[1, j].set_ylim(0.75, 1.25); ax[1, j].legend(fontsize=6.5)
-        ax[1, j].set_xlabel('λ (µm)'); ax[1, j].set_xlim(lo - 0.03, hi + 0.03)
-    ax[0, 0].legend(fontsize=6.5); ax[1, 0].set_ylabel('data / model')
+        A(0, j).plot(grid, mod / np.nanmedian(mod[ib]), 'm--', lw=1, label='CALSPEC × λ⁻¹ × T' if j == 0 else None)
+        A(0, j).set_title(f'{filt} {feat}', fontsize=10); A(0, j).set_ylim(-0.1, ylim_hi(filt))
+        A(1, j).axhline(1, c='k', lw=0.5); A(1, j).set_ylim(0.75, 1.25); A(1, j).legend(fontsize=6.5)
+        A(1, j).set_xlabel('λ (µm)'); A(1, j).set_xlim(lo - 0.03, hi + 0.03)
+    A(0, 0).legend(fontsize=6.5); A(1, 0).set_ylabel('data / model')
     plt.tight_layout(); plt.savefig(os.path.join(figs, 'matched_spectra.png'), dpi=110); plt.close()
 
 

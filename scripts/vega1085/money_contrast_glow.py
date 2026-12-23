@@ -10,14 +10,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import roman_psf_grating as g
 plt.rcParams.update({'font.family': 'serif', 'font.size': 10})
 out, figs = sys.argv[1:3]
-FILTERS = ('F062', 'F087', 'F146')
-FC = {'F062': '#4060c0', 'F087': '#30a060', 'F146': '#c04040'}
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import FILTERS, FC, NC, NROW, is_sat
+XT = [0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 2.3]
 AC = {'A1': '#f07030', 'A2': '#a04010', 'B1': '#3090f0', 'B2': '#104080'}
 Z = {(f, ft): np.load(f'{out}/matched/matched_{f}_{ft}.npz') for f in FILTERS for ft in 'AB'}
-fig = plt.figure(figsize=(17, 10))
-gs = fig.add_gridspec(2, 3, height_ratios=[1.25, 1], hspace=0.3, wspace=0.25)
+fig = plt.figure(figsize=(5.4 * NC, 6.2 + 4.6 * NROW))
+G = fig.add_gridspec(1 + NROW, NC, height_ratios=[1.35] + [1] * NROW, hspace=0.32, wspace=0.25)
+gt = G[0, :].subgridspec(1, 3, wspace=0.25)
 for i, feat in enumerate('AB'):
-    ax = fig.add_subplot(gs[0, i]); ally = []
+    ax = fig.add_subplot(gt[0, i]); ally = []
     for f in FILTERS:
         z = Z[(f, feat)]; grid = z['grid']; E = z['eta_mf_glow']; lo, hi, piv = g.band(f)
         for e in E:
@@ -25,7 +27,7 @@ for i, feat in enumerate('AB'):
         med = np.nanmedian(E, 0)
         ok = np.isfinite(med) & (grid > lo + 0.02) & (grid < hi - 0.02) & (med > 0)
         ally += list(np.nanpercentile(E[:, ok], 5, 0)) + list(np.nanpercentile(E[:, ok], 95, 0))
-        sat = f == 'F062' and feat == 'A'
+        sat = is_sat(f, feat)
         C = np.nanmedian(z['C_mf_glow'])
         ax.plot(grid, med, c=FC[f], lw=2, label=f'{f}: arm contrast ' + ('— (saturated)' if sat else f'{C:.2e}'))
         if not sat:
@@ -34,12 +36,12 @@ for i, feat in enumerate('AB'):
             ax.plot(xx, np.exp(np.polyval(pf, np.log(xx / piv))), 'k--', lw=0.9)
             ax.text(piv, np.exp(pf[1]) * 1.6, f'λ$^{{{pf[0]:.1f}}}$', ha='center', fontsize=9)
     ally = np.array(ally); ally = ally[np.isfinite(ally) & (ally > 0)]
-    ax.set_xscale('log'); ax.set_yscale('log'); ax.set_xlim(0.45, 2.1); ax.set_ylim(ally.min() / 1.5, ally.max() * 1.5)
-    ax.set_xticks([0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0]); ax.set_xticklabels(['0.5', '0.6', '0.8', '1.0', '1.2', '1.5', '2.0'])
+    ax.set_xscale('log'); ax.set_yscale('log'); ax.set_xlim(0.45, 2.4); ax.set_ylim(ally.min() / 1.5, ally.max() * 1.5)
+    ax.set_xticks(XT); ax.set_xticklabels([f'{x:g}' for x in XT])
     ax.set_xlabel('λ (µm)'); ax.set_ylabel("η(λ): fraction of Vega's light per arm")
     ax.set_title(f'feature {feat}: efficiency η(λ) per arm', fontsize=10)
     ax.legend(fontsize=7.5, loc='lower left'); ax.grid(alpha=0.3, which='both')
-ax = fig.add_subplot(gs[0, 2])
+ax = fig.add_subplot(gt[0, 2])
 for k, (feat, mk) in enumerate((('A', 'o'), ('B', 's'))):
     xs, ys, es = [], [], []
     for j, f in enumerate(FILTERS):
@@ -49,12 +51,12 @@ for k, (feat, mk) in enumerate((('A', 'o'), ('B', 's'))):
         m = -2.5 * np.log10(C)
         xs.append(j + 0.1 * (2 * k - 1)); ys.append(np.median(m)); es.append(np.std(m))
     ax.errorbar(xs, ys, es, fmt=mk, ms=8, capsize=3, label=f'feature {feat} (one arm)')
-ax.invert_yaxis(); ax.set_xticks(range(3)); ax.set_xticklabels(FILTERS)
+ax.invert_yaxis(); ax.set_xticks(range(len(FILTERS))); ax.set_xticklabels(FILTERS)
 ax.set_ylabel('Δm = −2.5 log$_{10}$(C) below Vega'); ax.grid(alpha=0.3); ax.legend(fontsize=8, loc='upper left')
 ax.set_title('in-band contrast of one arm (median, ± sd)', fontsize=10)
 ax.text(0.02, 0.03, 'F062 A: saturated, no contrast', transform=ax.transAxes, fontsize=8)
 for j, f in enumerate(FILTERS):
-    ax = fig.add_subplot(gs[1, j])
+    ax = fig.add_subplot(G[1 + j // NC, j % NC])
     for feat in 'AB':
         z = Z[(f, feat)]
         for arm in (feat + '1', feat + '2'):

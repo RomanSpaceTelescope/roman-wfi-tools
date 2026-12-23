@@ -17,7 +17,8 @@ out, figs = sys.argv[1:3]
 D = json.load(open(f'{out}/dispersion_refit.json'))
 PS = pd.read_csv(f'{out}/platescale.csv', dtype={'visit': str})
 SC = {'A': 'scale_60', 'B': 'scale_0'}
-CASES = [('F062', 'B'), ('F087', 'A'), ('F087', 'B'), ('F146', 'A'), ('F146', 'B')]
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import CASES, FC as cols, WIDE
 acc = {c: [] for c in CASES}
 for p in sorted(glob.glob(f'{out}/parts/*.npz')):
     z = np.load(p); m = json.loads(str(z['meta'])); f = m['filter'].upper()
@@ -36,11 +37,10 @@ for p in sorted(glob.glob(f'{out}/parts/*.npz')):
 d = np.arange(-20, 21, dtype=float)
 gauss = lambda x, a, mu, sg, c: a * np.exp(-0.5 * ((x - mu) / sg) ** 2) + c
 res = {}
-fig, ax = plt.subplots(2, 2, figsize=(14, 9))
-cols = {'F062': '#4060c0', 'F087': '#30a060', 'F146': '#c04040'}
+fig, ax = plt.subplots(2, 2, figsize=(16, 11))
 for (f, feat), L in acc.items():
     lo, hi, _ = g.band(f)
-    edges = np.linspace(lo + 0.01, hi - 0.01, 9 if f != 'F146' else 15)
+    edges = np.linspace(lo + 0.01, hi - 0.01, 15 if f in WIDE else 9)
     rows = []
     for a, b in zip(edges[:-1], edges[1:]):
         prof, ropt, rbox = [], [], []

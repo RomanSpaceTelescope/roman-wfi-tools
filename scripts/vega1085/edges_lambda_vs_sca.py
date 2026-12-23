@@ -25,7 +25,7 @@ plt.rcParams.update({'font.family': 'serif', 'font.size': 10})
 warnings.filterwarnings('ignore')
 
 SCALE_COL = {'A': 'scale_60', 'B': 'scale_0'}
-CASES = [('F062', 'B'), ('F087', 'A'), ('F087', 'B'), ('F146', 'A'), ('F146', 'B')]
+from common import CASES, FILTERS, fax, NC, NROW, grid_size
 _V = fits.getdata(os.path.expanduser('~/.cache/roman-grating-spec/alpha_lyr_stis_012.fits'))
 VWL, VFL = _V['WAVELENGTH'] / 1e4, _V['FLUX']
 
@@ -78,12 +78,12 @@ def main():
     T = pd.DataFrame(rows)
     T.to_csv(os.path.join(out, 'edges_lambda_vs_sca.csv'), index=False)
 
-    filters = ['F062', 'F087', 'F146']
-    fig, ax = plt.subplots(2, 3, figsize=(17, 8.5), sharex=True)
+    filters = list(FILTERS)
+    fig, ax = plt.subplots(2 * NROW, NC, figsize=grid_size(5.6, 4.3), sharex=True, squeeze=False)
     stats = {}
     for j, filt in enumerate(filters):
         for i, (side, name) in enumerate((('blue', 'blue edge'), ('red', 'red edge'))):
-            a = ax[i, j]
+            a = fax(ax, i, j)
             t = T[T.filt == filt]
             mod = t.groupby('sca')[f'model_{side}'].median()
             hm = t.groupby('sca')[f'stpsf_{side}_halfmax'].median()
@@ -112,8 +112,9 @@ def main():
             a.axhline(0, c='k', lw=0.4)
             a.set_title(f'{filt} {name}: λ ≈ {ref:.4f} µm', fontsize=10)
             a.set_ylabel('Δλ_edge vs SCA median (Å)'); a.grid(alpha=0.3)
+            a.set_xticks(range(1, 19))
             if i == 1:
-                a.set_xlabel('SCA'); a.set_xticks(range(1, 19))
+                a.set_xlabel('SCA')
             a.legend(fontsize=7, loc='best')
     fig.suptitle('PID 1085 Vega: band-edge wavelength per SCA from the grating streaks vs the per-SCA STPSF throughput\n'
                  'data: λ = (r_edge · local pixel scale − ρ0) / θ; each feature shifted by its median offset from the model (printed)',

@@ -34,9 +34,9 @@ MODE = 'tmpl'
 FEATS = {'A': ('A1', 'A2'), 'B': ('B1', 'B2')}
 SCALE_COL = {'A': 'scale_60', 'B': 'scale_0'}
 THETA0 = {'A': 40.8, 'B': 65.1}
-CASES = [('F062', 'B'), ('F087', 'A'), ('F087', 'B'), ('F146', 'A'), ('F146', 'B')]   # F062 A saturated
-LINES = {'Hα': 0.65646, 'P11': 0.88642, 'P10': 0.90174, 'P9': 0.92315, 'Pε': 0.95486,
-         'Pδ': 1.00521, 'Pγ': 1.09411, 'Pβ': 1.28216}   # vacuum µm
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import CASES, LINES   # all filters, saturated arms (F062 A) dropped
+NCOL = 5
 VEGA = os.path.expanduser('~/.cache/roman-grating-spec/alpha_lyr_stis_012.fits')
 _V = fits.getdata(VEGA)
 VWL, VFL = _V['WAVELENGTH'] / 1e4, _V['FLUX']   # STIS CALSPEC wavelengths are vacuum
@@ -186,8 +186,12 @@ def main():
     PS = pd.read_csv(os.path.join(out, 'platescale.csv'), dtype={'visit': str})
     E = pd.read_csv(os.path.join(out, f'edges_{MODE}.csv'), dtype={'visit': str})
     res = {}
-    fig, axes = plt.subplots(3, len(CASES), figsize=(5.2 * len(CASES), 11),
-                             gridspec_kw={'height_ratios': [3, 1.3, 1.3]})
+    nb = -(-len(CASES) // NCOL)
+    fig, axes = plt.subplots(3 * nb, min(NCOL, len(CASES)), figsize=(5.2 * min(NCOL, len(CASES)), 11 * nb),
+                             gridspec_kw={'height_ratios': [3, 1.3, 1.3] * nb}, squeeze=False)
+    for k in range(len(CASES), nb * NCOL):
+        for a in axes[3 * (k // NCOL):3 * (k // NCOL) + 3, k % NCOL]:
+            a.set_visible(False)
     for j, (filt, feat) in enumerate(CASES):
         lo, hi, _ = g.band(filt)
         rho, med, err, T = stack(P, PS, filt, feat)
@@ -211,7 +215,7 @@ def main():
         R['line_offsets_A'] = lc
         res[f'{filt}_{feat}'] = R
         # ---- plot
-        a0, a1, a2 = axes[:, j]
+        a0, a1, a2 = axes[3 * (j // NCOL):3 * (j // NCOL) + 3, j % NCOL]
         for v, c, ls in (('edges', '#888888', ':'), ('full', '#d83b3b', '-'), ('lines', '#3b6fd8', '-')):
             th, r0 = R[v]['theta'], R[v]['rho0']
             lam = (rho - r0) / th
@@ -223,7 +227,7 @@ def main():
             ib = (lam > lo + 0.02) & (lam < hi - 0.02) & np.isfinite(med)
             mod *= np.nansum(med[ib] * mod[ib]) / np.nansum(mod[ib] ** 2)
             if v == 'full':
-                a0.plot(lam, med, 'k', lw=1.4, label='data (median of 72 traces)')
+                a0.plot(lam, med, 'k', lw=1.4, label=f'data (median of {len(T)} traces)')
             a0.plot(lam, mod, c=c, ls=ls, lw=1.1,
                     label=f'{v}: θ = {th:.3f}″/µm, ρ0 = {r0:+.2f}″')
             dx = np.median(np.diff(lam))
@@ -246,7 +250,7 @@ def main():
         a1.axhline(0, c='k', lw=0.4); a1.set_ylim(-0.12, 0.12); a1.set_ylabel('line residual (offset)')
         a1.legend(fontsize=6, ncol=3)
         a2.set_ylim(0.9, 1.05); a2.set_xlabel('λ (µm), lines-fit scale'); a2.legend(fontsize=7, loc='lower right')
-        if j == 0:
+        if j % NCOL == 0:
             a0.set_ylabel('flux / in-band median')
     fig.suptitle('PID 1085 Vega: dispersion refit against CALSPEC (λ = (ρ − ρ0)/θ, ρ = r × local pixel scale)', y=0.995)
     plt.tight_layout()

@@ -17,8 +17,9 @@ sys.path.insert(0, HERE); sys.path.insert(0, os.path.dirname(os.path.dirname(HER
 import roman_psf_grating as g
 from refit_dispersion import model as vega_model_median
 from matched_extract import CASES, wmedian, trace_weights
+from common import FILTERS, FC, NC, NROW, is_sat
+XT = [0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 2.3]
 plt.rcParams.update({'font.family': 'serif', 'font.size': 10})
-FC = {'F062': '#4060c0', 'F087': '#30a060', 'F146': '#c04040'}
 SYS = ('mf_data', 'mf_stpsf', 'mf_glow')
 
 
@@ -31,16 +32,17 @@ def load(out):
 
 
 def spectra(Z, figs):
-    fig = plt.figure(figsize=(18, 10))
-    gs = fig.add_gridspec(4, 3, height_ratios=[3, 1, 3, 1], hspace=0.55, wspace=0.18)
+    fig = plt.figure(figsize=(5.8 * NC, 10 * NROW))
+    gs = fig.add_gridspec(4 * NROW, NC, height_ratios=[3, 1, 3, 1] * NROW, hspace=0.55, wspace=0.18)
     cm = plt.cm.viridis
     for (f, feat), z in Z.items():
-        j, i = ['F062', 'F087', 'F146'].index(f), 'AB'.index(feat)
+        j, i = FILTERS.index(f), 'AB'.index(feat)
+        R0, C0 = 4 * (j // NC), j % NC
         lo, hi, _ = g.band(f); grid = z['grid']
         ib = (grid > lo + 0.015) & (grid < hi - 0.015)
         mod = vega_model_median(grid, f, -2.0, 0.003)
         mod = mod / np.nanmedian(mod[ib])
-        a0 = fig.add_subplot(gs[2 * i, j]); a1 = fig.add_subplot(gs[2 * i + 1, j], sharex=a0)
+        a0 = fig.add_subplot(gs[R0 + 2 * i, C0]); a1 = fig.add_subplot(gs[R0 + 2 * i + 1, C0], sharex=a0)
         meds = {}
         for m in SYS:
             N = z[f'flux_{m}'] / np.nanmedian(z[f'flux_{m}'][:, ib], 1, keepdims=True)
@@ -62,7 +64,7 @@ def spectra(Z, figs):
         a0.set_ylim(-0.1, 1.15 * np.nanmax(np.r_[med[wb], sc * mod[wb]])); a0.axhline(0, c='k', lw=0.4)
         a0.set_xlim(lo - 0.03, hi + 0.03); a1.set_ylim(0.75, 1.25)
         a0.set_title(f'{f}  feature {feat}   (data/model ∝ λ$^{{{p:+.2f}}}$)')
-        if f == 'F062' and feat == 'A':
+        if is_sat(f, feat):
             a0.text(0.03, 0.75, 'streak saturated\n(blue half lost)', transform=a0.transAxes, fontsize=9)
         a0.legend(fontsize=7, loc='upper right'); plt.setp(a0.get_xticklabels(), visible=False)
         a1.set_xlabel('λ (µm)'); a1.set_ylabel('data / model'); a1.grid(alpha=0.3)
@@ -71,7 +73,7 @@ def spectra(Z, figs):
         a0.set_ylabel('normalised flux')
     sm = plt.cm.ScalarMappable(cmap=cm, norm=plt.Normalize(1, 18))
     fig.colorbar(sm, ax=fig.axes, fraction=0.012, pad=0.01, label='SCA (WFI)')
-    fig.suptitle('PID 1085: Vega seen through the PSF grating streaks — core matched filter + glow templates', y=0.94)
+    fig.suptitle('PID 1085: Vega seen through the PSF grating streaks — core matched filter + glow templates', y=0.915)
     plt.savefig(os.path.join(figs, 'money_vega_grating_mfglow.png'), dpi=130, bbox_inches='tight'); plt.close()
 
 
@@ -88,9 +90,9 @@ def eta(Z, figs):
         a = ax[i]
         a.fill_between([], [], color='0.6', alpha=0.4, label='band = spread of data-P / STPSF / mf_glow')
         a.set_xscale('log'); a.set_yscale('log'); a.grid(alpha=0.3, which='both')
-        a.set_xticks([0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0]); a.set_xticklabels(['0.5', '0.6', '0.8', '1.0', '1.2', '1.5', '2.0'])
+        a.set_xticks(XT); a.set_xticklabels([f'{x:g}' for x in XT])
         a.set_xlabel('λ (µm)'); a.set_ylabel("η(λ): fraction of Vega's light in one arm (total)")
-        a.set_title(f'feature {feat}: grating efficiency per arm (72 traces, 18 SCAs)')
+        a.set_title(f'feature {feat}: grating efficiency per arm (all traces, 18 SCAs)')
         a.legend(fontsize=7.5, loc='lower left')
     ax[0].text(0.6, 0.93, 'F062 A: saturated blue half', transform=ax[0].transAxes, fontsize=8)
     plt.tight_layout(); plt.savefig(os.path.join(figs, 'money_matched_eta.png'), dpi=130); plt.close()
@@ -104,7 +106,7 @@ def contrast(Z, figs):
         if not np.isfinite(C).any():
             continue
         a = ax['AB'.index(feat)]
-        off = {'F062': -0.2, 'F087': 0, 'F146': 0.2}[f]
+        off = 0.07 * (FILTERS.index(f) - (len(FILTERS) - 1) / 2)
         a.plot(z['sca'] + off, C, 'o', c=FC[f], ms=4, alpha=0.7, mec='none', label=f'{f}: one arm, one exposure')
         meds = [np.nanmedian(z[f'C_{m}']) for m in SYS]
         a.axhline(meds[2], c=FC[f], lw=1.5)

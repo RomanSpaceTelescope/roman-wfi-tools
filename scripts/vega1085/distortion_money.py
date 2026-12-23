@@ -3,7 +3,7 @@ Per feature (A along 60°, B along 0°): focal-plane maps of the measured k
 (px/µm) ÷ median, the prediction 1/(local pixel scale) ÷ median, and their
 ratio (= sky angle per µm, should be flat), plus measured vs predicted.
 Per SCA: median over filters, passes and edges of the well-measured edges
-(F062 A excluded: saturated). Usage: python distortion_money.py OUT FIGDIR [MODE]"""
+(saturated arms excluded). Usage: python distortion_money.py OUT FIGDIR [MODE]"""
 import os, sys, numpy as np, pandas as pd, matplotlib
 matplotlib.use('Agg'); import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
@@ -14,8 +14,13 @@ out, figs = sys.argv[1:3]; mode = sys.argv[3] if len(sys.argv) > 3 else 'tmpl'
 E = pd.read_csv(f'{out}/edges_{mode}.csv', dtype={'visit': str})
 PS = pd.read_csv(f'{out}/platescale.csv', dtype={'visit': str})
 M = E[E.arm.isin(['A', 'B'])].merge(PS, on=['visit', 'filt', 'sca'])
-USE = {'A': [('F087', 'k_red'), ('F087', 'k_blue'), ('F146', 'k_red'), ('F146', 'k_blue')],
-       'B': [('F062', 'k_red'), ('F062', 'k_blue'), ('F087', 'k_red'), ('F087', 'k_blue'), ('F146', 'k_blue')]}
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import FILTERS, FC, is_sat
+# every edge found in ≥ 50 % of the exposures, saturated arms (F062 A) left out;
+# this reproduces the hand-picked list of 2026-12-11 (F146 B red, 12/36, drops out)
+USE = {ft: [(f, col) for f in FILTERS for col in ('k_red', 'k_blue') if not is_sat(f, ft)
+            and M[(M.feature == ft) & (M.filt == f)][col].notna().mean() >= 0.5] for ft in 'AB'}
+print('edges used:', USE)
 SC = {'A': 'scale_60', 'B': 'scale_0'}
 LIM = 0.045
 fig = plt.figure(figsize=(19, 9.6))
@@ -58,7 +63,7 @@ for i, feat in enumerate('AB'):
             ax.text(0, -116, f'SCA-to-SCA rms: {stats[feat][1]:.2f} %  (measured k: {stats[feat][0]:.2f} %)',
                     ha='center', fontsize=10, weight='bold')
     ax = fig.add_subplot(gs[i, 3])
-    for f, c in zip(('F062', 'F087', 'F146'), ('#4060c0', '#30a060', '#c04040')):
+    for f, c in [(f_, FC[f_]) for f_ in FILTERS]:
         q = P[P.filt == f]
         if q.empty:
             continue
