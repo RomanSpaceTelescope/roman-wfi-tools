@@ -3518,13 +3518,14 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             halo_rows = roman_halo_level.find_glow(store, grid, OVERLAP_BIN,
                                                    **halo_l)
             for r in halo_rows:
-                _log(f"--halo-level: star {r['ra']:.5f} {r['dec']:+.5f} "
-                     f"({r['star_n_sat']} saturated px): {r['visit_id']}/"
-                     f"{r['exposure']} SCA {r['in_sca']}: excess "
-                     f"{r['excess']} x halo -> {r['action']} ({r['source']})")
-            for it in store.items:      # out of the sky fit
-                if it.get('halo'):
-                    it['val'] = np.full_like(it['val'], np.nan)
+                sat = f" ({r['star_n_sat']} saturated px)" if r['star_n_sat'] else ''
+                exc = (f"excess {r['excess']} x "
+                       f"{'sky' if r['star'] == 'fan' else 'halo'} "
+                       if r['excess'] != '' else '')
+                _log(f"--halo-level: {r['ra']:.5f} {r['dec']:+.5f}{sat}: "
+                     f"{r['visit_id']}/{r['exposure']} SCA {r['in_sca']}: "
+                     f"{exc}-> {r['action']} ({r['source']})")
+            roman_halo_level.mask_fit(store, OVERLAP_BIN)
         if overlap:
             summ = sky_overlap(store, acc, gain=sky == 'overlap-gain',
                                out_dir=out_dir, units=units or '',
@@ -3537,10 +3538,16 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             os.makedirs(out_dir, exist_ok=True)
             _write_csv(os.path.join(out_dir, roman_halo_level.HALO_CSV),
                        halo_rows)
-            _log(f"--halo-level: {hl['n_level']} input(s) levelled, "
-                 f"{hl['n_drop']} dropped; {hl['mpix_levelled']:.2f} Mpx that "
-                 f"nothing else covers filled at the common halo level "
-                 f"({roman_halo_level.HALO_CSV})")
+            for r in halo_rows:
+                if r.get('px_removed') == 0:
+                    _log(f"WARNING: --halo-level: {r['action']} at {r['ra']:.5f} "
+                         f"{r['dec']:+.5f} took nothing out of {r['visit_id']}/"
+                         f"{r['exposure']} SCA {r['in_sca']} (no data there, or "
+                         "no other image covers it)")
+            _log(f"--halo-level: {hl['n_level']} input(s) leveled, "
+                 f"{hl['n_drop']} dropped, {hl['n_cut']} cut; "
+                 f"{hl['mpix_leveled']:.2f} Mpx that nothing else covers filled "
+                 f"at the common halo level ({roman_halo_level.HALO_CSV})")
         if halo_x is not None:
             if True:
                 hx = halo_exclude(store, acc, **{k: v for k, v in halo_x.items()
@@ -4621,14 +4628,19 @@ Examples:
                         "only where nothing else covers the sky, with their "
                         "smooth light level reset to the halo the other "
                         "images show. Cosmetic: do not measure faint extended "
-                        f"light there. Decisions in {roman_halo_level.HALO_CSV}. "
+                        "light there. Also cuts the fan of light out of an "
+                        "image with a star just off its edge (100+ saturated "
+                        "pixels) where another image covers the sky. "
+                        f"Decisions in {roman_halo_level.HALO_CSV}. "
                         "Replaces --halo-exclude and its helpers.")
     p.add_argument('--halo-level-from', default=None, metavar='CSV',
                    help=f"--halo-level with your own decisions: an edited "
                         f"{roman_halo_level.HALO_CSV} (or the folder holding "
                         "it). Column action: keep (use the image as it is), "
-                        "level (as above) or drop (never use it, even if a "
-                        "hole is left). Rows can be added.")
+                        "level (as above), drop (never use it, even if a "
+                        "hole is left) or cut (take a circle of radius_arcsec "
+                        "round ra, dec out of that image where others cover "
+                        "it). Rows can be added.")
     p.add_argument('--sky-edge-common', action='store_true',
                    help="With --sky-surface-per sca: also fit the pattern "
                         "common to all SCAs (unseen by overlaps when the "

@@ -64,6 +64,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 **Bright-star wings** (`psf-grating.md`, `grating-spec.md`, `halo.md`)
 - `roman_psf_grating.py`, `roman_grating_spec.py` — grating streaks in saturated wings; one star's grating spectrum vs a template.
 - `roman_halo.py` — remove saturated-star halos and spikes.
+- `roman_halo_level.py` — `roman-mosaic --halo-level`: no detector-shaped blocks round very bright stars (`stacks-and-mosaics.md`).
 
 **Program level** (`program-tools.md`, `lflat.md`)
 - `roman_catalog.py`, `roman_catalog_force.py`, `roman_catalog_plots.py` — program source catalog (`--update`, Gaia names); forced gap filling; diagnostic plots.

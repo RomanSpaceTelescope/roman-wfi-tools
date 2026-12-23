@@ -391,6 +391,7 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--weight ivar\|uniform` | One 1/median err² weight per input SCA (default), or plain mean |
 | `--sky match\|keep\|overlap\|overlap-gain` | Common sky level (default), as calibrated, one offset per SCA fitted on the overlaps, or an offset and a gain per SCA ([below](#sky-levels-on-structured-backgrounds---sky-overlap)) |
 | `--sky-surface DEG`, `--sky-surface-per exposure\|sca` | With `--sky overlap[-gain]`: besides one offset per SCA, fit a smooth polynomial (degree DEG, no constant) jointly from the overlaps and subtract it. `exposure` (default): one surface per exposure over the grid (scattered light, zodi). `sca`: one surface per detector in its own frame, shared by all its exposures (SCA-shaped blocks with gradients inside); needs dithers that put different SCAs on the same sky (1089: one SCA pitch). Coefficients → `sky_surface` in `mosaic_inputs.csv`. One job only (no `--split`, `--sky-solve-only`, `--outlier-reject`). Default off |
+| `--halo-level [NSAT]`, `--halo-level-from CSV` | With `--sky overlap[-gain]`: no detector-shaped blocks round very bright stars (≥ NSAT saturated pixels, default 5000), and your own decisions per image, see [below](#blocks-round-very-bright-stars---halo-level) |
 | `--sky-solve-only`, `--sky-offsets CSV\|DIR` | Two-pass `--sky overlap` without its scratch: pass 1 solves the offsets only, pass 2 applies them with `--sky keep` (also with `--split-stage`), see [below](#two-pass-sky---sky-solve-only---sky-offsets) |
 | `--feather PX` | Taper each input SCA's weight from 0 at its (trimmed) edge to full at PX px in (default 0 = off) |
 | `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
@@ -431,6 +432,7 @@ label plus the number of exposures, e.g.
 | `mosaic_members.csv` | Exposures, pointing offsets, `missing_scas` (never streamed) |
 | `mosaic_inputs.csv` | One row per input SCA: PHOTMJSR, `zp_k` / `zp_dmag` (flux-scale correction applied; 1 / 0 = none), sky subtracted, weight, registration shift, `stripe_rms`, used or left out, seconds; with `--sky overlap`: `sky_offset` (MJy/sr, subtracted), `sky_gain`, `n_overlaps` |
 | `mosaic_overlaps.csv` | `--sky overlap` only: one row per overlapping pair of input SCAs: blocks used, measured difference ± error, scatter, used in the solve, residual after it |
+| `mosaic_halo_inputs.csv` | `--halo-level` only: one row per bright star and image that holds it, and one per fan of light (`star` = `fan`): saturated pixels, `excess` (the image's extra light, in units of the star's halo, or of the sky for a fan), `action` (keep / level / drop / cut), pixels removed and put back, `radius_arcsec` of a cut. Edit it for `--halo-level-from` |
 | `mosaic_selfcal.csv` | `--selfcal` only: one row per SCA: files, pointings, pattern rms (DN/s), fraction of pixels measured and masked as sources, minutes |
 | `mosaic_footprint.csv` | The first exposure's SCA outlines on the grid (written first, so it survives a crash); used by `--clip-to-scas`, `roman-color --sca` and the zoom overlay |
 | `<label>_zoom/` | With `--zoom`, built straight from the accumulators (no tiles read back) |
@@ -715,6 +717,75 @@ The new PNG goes next to the old one, named after the settings, e.g.
   PR #74 don't have it).
 - No exposures-per-pixel PNG is re-rendered.
 - A folder that can't be read is logged, but the exit code stays 0.
+
+### Blocks round very bright stars (`--halo-level`)
+
+A very bright star (1089: up to 91,000 saturated pixels) can sit in a patchwork
+of bright, detector-shaped blocks. The star's halo is not the cause. Its halo
+is round, and it is the same in every image, whether or not the star is on that
+detector. But an image with the star **well inside** the detector also holds a
+second glow, with lobes, arcs and dark rays. It is several times brighter than
+the halo, it is different in every dither, and it ends where the detector ends.
+Images that catch the star at their very edge do not have it.
+
+```bash
+roman-mosaic --program 1089 --execution-plan 9 --pass 2 --group-by filter \
+    --destripe --sky overlap --sky-mask-stars 50 --halo-level
+```
+
+How it works:
+
+1. **Find the images with a glow.** For each star with at least NSAT saturated
+   pixels, every image that holds it is compared with the halo the other
+   images show. `excess` is the median extra light divided by the halo. On 1089
+   it is −0.24 to 0.13 for clean images and 0.95 to 6.8 for the others; the
+   limit is 0.3.
+2. **Leave them out**, of the sky fit and of the mosaic.
+3. **Fill what nothing else covers** from those images, with their smooth light
+   level replaced by the common halo. Stars, spikes and small detail stay as
+   observed.
+4. **Cut fans of light.** Fainter stars (100 or more saturated pixels) have a
+   different problem: with the star just off a detector's edge, its light
+   fans out across that one image and stops at the edge, so the star looks cut
+   in half. An image that is brighter next to such a star than the images that
+   hold the star (by more than 10 % of the sky) is faded out in a circle round
+   it, where another image covers the sky.
+
+<p align="center"><img src="../img/mosaic_1089_halo_level.jpg" width="900" alt="1089 bright star in F062, F106 and F213: --sky overlap, --halo-exclude matched and blended, --halo-level"></p>
+
+**Decide by hand.** `mosaic_halo_inputs.csv` lists every star and image with the
+`action` taken. Change it, or add rows, and run again:
+
+| `action` | What it means |
+| --- | --- |
+| `keep` | Use the image as it is |
+| `level` | Use it only where nothing else covers the sky, at the common halo level |
+| `drop` | Never use it, even if that leaves a hole |
+| `cut` | Take a circle of `radius_arcsec` round `ra`, `dec` out of this image, where another image covers the sky. Works for any defect, not only stars |
+
+```bash
+# try it on a small box first, then use the same file for the full mosaic
+roman-mosaic ... --halo-level-from mosaic_halo_inputs.csv --near 316.2335 43.9270 --box 14 14
+```
+
+An added row needs `ra`, `dec` (the star, or the defect), `visit_id`,
+`exposure`, `in_sca` and `action` (and `radius_arcsec` for `cut`). Each filter has its own exposures, so each has its own file.
+
+Limits:
+
+- **The filled area is cosmetic.** Its smooth light is interpolated from around
+  it, so do not measure nebulosity or faint extended sources there. Stars keep
+  their light but have the glow's extra noise.
+- An image with a glow is left out over its whole area, so sky it shared with
+  other images has one exposure less.
+- Faint texture from the glow can remain in the filled area at a hard stretch.
+- Spikes can jump by a few pixels where the images change. That is not touched.
+- If no other image shows the star's halo, the image is used as it is
+  (`not measurable` in the table). A fan that no other image covers also stays.
+- Scratch: 12 bytes per input pixel, as `--halo-exclude`. Time: about 20 s per
+  image with a glow, 1-4 s to find them in a 14′ box.
+- Not with `--split`, `--sky-surface`, `--outlier-reject`, `--sky-solve-only` or
+  `--halo-exclude` (which it replaces).
 
 ### Display flags
 
