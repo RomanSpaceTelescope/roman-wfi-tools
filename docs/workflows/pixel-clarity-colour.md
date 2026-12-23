@@ -77,6 +77,20 @@ it in a browser from disk. The folder also holds a copy of the JSON
 (`pixel_clarity_color.json`), so you can make it again. With `--format tiff`
 the JSON goes into the TIFF's ImageDescription too.
 
+**Same orientation as in Pixel Clarity.** The JSON holds the colours, not the
+angle of the view. Read the angle in Pixel Clarity's turn button and give it
+to roman-zoom:
+
+```bash
+# north up, as a HiPS opens in Pixel Clarity
+roman-zoom --color-json mosaic_color.json $O/01054/mosaics --north-up
+# the view turned by 25 degrees there
+roman-zoom --color-json mosaic_color.json $O/01054/mosaics --north-up --turn 25
+```
+
+Without these options the picture lies along the detectors. See
+[Turning the picture](../reference/stacks-and-mosaics.md#turning-the-picture---north-up---turn).
+
 ## 4b. Colour HiPS: `roman-hips --color-json`
 
 ```bash

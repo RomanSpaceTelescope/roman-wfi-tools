@@ -431,6 +431,7 @@ roman-zoom <out-dir>/<label> --format html,mbtiles,tiff --stretch sqrt
 roman-zoom <out-dir>/<label> --near 264.35 73.18 --radius 6 --clip-to-scas
 roman-zoom stack/sca_04.fits                         # FITS: same stretch flags, its WCS for RA/Dec
 roman-zoom rgb_full.png                              # PNG/JPEG/TIFF: used as is
+roman-zoom <out-dir>/<label> --north-up --turn 25    # north up, then 25° counterclockwise
 roman-mosaic --from-tiles <out-dir>/<label> --zoom   # same as the first line, plus the PNG
 roman-zoom --color-json mosaic_color.json <out-dir>  # colours set in Pixel Clarity, any number of filters
 ```

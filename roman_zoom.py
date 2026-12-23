@@ -40,8 +40,15 @@ Colour: `--rgb` (three mosaics on one grid, roman-color's limits) or
 `--color-json` (any number of mosaics coloured with a Pixel Clarity
 colour-settings file, `roman_pixclarity`; `ColorMosaicSource`).
 
+Orientation: the picture lies as its pixels do (a mosaic: along the detectors).
+`--north-up [icrs|galactic|ecliptic]` and `--turn DEG` turn it first
+(`TurnedSource`): the finished 8-bit picture is resampled once (cubic spline;
+quarter turns are exact) and its WCS turned with it.
+
 Memory: besides the input strip, only the half-resolution level stays in
-RAM (8 bits per pixel: ~130 MB for a full-field mosaic, x3 for RGB).
+RAM (8 bits per pixel: ~130 MB for a full-field mosaic, x3 for RGB). A
+turned picture is also kept whole at full resolution (~500 MB, x3 for RGB; on
+TMPDIR above 1.5 GB).
 """
 
 from __future__ import annotations
@@ -577,6 +584,281 @@ class ImageSource:
         return {}
 
 
+# ---------------------------------------------------------------------------
+# Turning the picture (--turn, --north-up)
+# ---------------------------------------------------------------------------
+
+FRAMES = ('icrs', 'galactic', 'ecliptic')
+
+
+def _turn_matrix(deg):
+    """2x2 matrix that turns picture offsets (u right, v DOWN) by `deg`
+    counterclockwise as seen on screen. Exact for quarter turns."""
+    q = (deg % 360.0) / 90.0
+    if q == int(q):
+        c, s = ((1, 0), (0, 1), (-1, 0), (0, -1))[int(q)]
+    else:
+        c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return np.array([[c, s], [-s, c]], np.float64)
+
+
+def sky_axes(w, x0, y1, u, v, frame='icrs'):
+    """(north, east): the directions of north and east of `frame` at picture
+    position (u, v), as picture offsets (right, down) in pixels per arcsec."""
+    from astropy.coordinates import SkyCoord
+    import astropy.units as un
+    name = {'ecliptic': 'barycentrictrueecliptic'}.get(frame, frame)
+    ra, dec = w.all_pix2world([x0 + u - 0.5], [y1 - 0.5 - v], 0)
+    c = SkyCoord(ra, dec, unit='deg', frame='icrs').transform_to(name)
+    step = 5 * un.arcsec
+    near = [c.directional_offset_by(a * un.deg, step).icrs for a in (0, 90)]
+    xy = [w.all_world2pix(p.ra.deg, p.dec.deg, 0) for p in near]
+    return [np.array([float(x[0]) - x0 + 0.5 - u,
+                      y1 - 0.5 - float(y[0]) - v]) / 5.0 for x, y in xy]
+
+
+def _sip_turned(sip, L):
+    """SIP A, B of the pixel offsets p' when p = L p' (p = offsets of the
+    WCS that has `sip`): the terms of L^-1 [A(L p'), B(L p')]."""
+    from math import comb
+    n = max(sip.a.shape[0], sip.b.shape[0])
+    out = []
+    for m in (sip.a, sip.b):
+        t = np.zeros((n, n))
+        for i, j in zip(*np.nonzero(m)):
+            for k in range(i + 1):          # (L00 p + L01 q)^i
+                for h in range(j + 1):      # (L10 p + L11 q)^j
+                    t[k + h, i + j - k - h] += (
+                        m[i, j] * comb(i, k) * L[0, 0] ** k * L[0, 1] ** (i - k)
+                        * comb(j, h) * L[1, 0] ** h * L[1, 1] ** (j - h))
+        out.append(t)
+    inv = np.linalg.inv(L)
+    return (inv[0, 0] * out[0] + inv[0, 1] * out[1],
+            inv[1, 0] * out[0] + inv[1, 1] * out[1])
+
+
+def turned_wcs(w, x0, y1, M, origin, height):
+    """WCS (0-based grid x = s - 0.5, y = height - 0.5 - t, i.e. `to_grid()` =
+    (0, height)) of a turned picture whose position (s, t) shows the picture
+    position (u, v) = M (s, t) + origin of the source with WCS `w`, grid
+    offset (x0, y1)."""
+    from astropy.wcs import WCS, Sip
+    D = np.diag([1.0, -1.0])
+    L = D @ M @ D                    # the same map between FITS pixel offsets
+    # FITS pixels: X = x0 + u + 1/2, Y = y1 + 1/2 - v; X' = s + 1/2, ...
+    b = (np.array([x0 + 0.5, y1 + 0.5])
+         + D @ (M @ np.array([-0.5, height + 0.5]) + origin))
+    out = WCS(naxis=2)
+    out.wcs.ctype = list(w.wcs.ctype)
+    out.wcs.crval = list(w.wcs.crval)
+    out.wcs.cunit = ['deg', 'deg']
+    out.wcs.radesys = w.wcs.radesys
+    out.wcs.cd = np.asarray(w.pixel_scale_matrix, float) @ L
+    out.wcs.crpix = np.linalg.solve(L, np.asarray(w.wcs.crpix, float) - b)
+    if getattr(w, 'sip', None) is not None:
+        a, bb = _sip_turned(w.sip, L)
+        out.sip = Sip(a, bb, None, None, out.wcs.crpix)
+    out.wcs.set()
+    return out
+
+
+class TurnedSource:
+    """Any of the inputs above, turned: `north_up` ('icrs', 'galactic' or
+    'ecliptic') puts that frame's north up and east to the left at the
+    centre of the picture (mirroring it if its pixels are mirrored on the
+    sky), then `turn` turns it counterclockwise by that many degrees. These
+    are Pixel Clarity's North up and turn (a HiPS there starts north up).
+
+    The source's finished 8-bit picture is kept (in RAM, or on TMPDIR when
+    big) and resampled once with a cubic spline (not Pillow's BICUBIC, which
+    moves stars by up to 0.1 px); quarter turns copy pixels. So colours
+    and limits are those of the picture that is not turned. The canvas is the
+    smallest one that holds the data, or with `near` the box that was asked
+    for, filled to its corners as far as the mosaic goes."""
+    BLOCK = 1024
+
+    def __init__(self, src, *, turn=0.0, north_up=None, near=None,
+                 radius_arcmin=0.0, workers=4):
+        turn = float(turn or 0.0)
+        if not math.isfinite(turn):
+            raise ValueError(f"--turn {turn}: not an angle")
+        if north_up is not None and north_up not in FRAMES:
+            raise ValueError(f"--north-up {north_up}: choose from "
+                             f"{', '.join(FRAMES)}")
+        if north_up and src.wcs is None:
+            raise ValueError(f"{src.name}: --north-up needs an image with a "
+                             f"sky WCS (use --turn DEG)")
+        self.src, self.bands, self.workers = src, src.bands, max(1, workers)
+        self.out_dir = src.out_dir
+        half = None
+        if near is not None:
+            cu, cv = self._near_uv(near)
+            half = max(cu, src.width - cu, cv, src.height - cv)
+            # a wider box to fill the corners; limits and title stay
+            r = (radius_arcmin if radius_arcmin > 0 else
+                 half * src.mp.pixel_scale / 60.0)
+            src.box = src.mp.box_near(near[0], near[1], r * math.sqrt(2) + 0.02)
+            x0, x1, y0, y1 = src.box
+            src.width, src.height = x1 - x0, y1 - y0
+            cu, cv = self._near_uv(near)
+        else:
+            cu, cv = src.width / 2.0, src.height / 2.0
+        F = np.eye(2)
+        if north_up:
+            n, e = sky_axes(src.wcs, *src.to_grid(), cu, cv, north_up)
+            F = _turn_matrix(-math.degrees(math.atan2(-n[0], -n[1])))
+            if (F @ e)[0] > 0:              # east to the right: mirrored
+                F = np.diag([-1.0, 1.0]) @ F
+        F = _turn_matrix(turn) @ F
+        self.F, self.M = F, F.T             # source -> turned offsets, back
+        self._spool()
+        if half is not None:
+            c = F @ [cu, cv]
+            lo, hi = np.floor(c - half + 1e-6), np.ceil(c + half - 1e-6)
+            dlo, dhi = self._extent()
+            lo, hi = np.maximum(lo, dlo), np.minimum(hi, dhi)
+        else:
+            lo, hi = self._extent()
+        self.width, self.height = (int(v) for v in hi - lo)
+        self.origin = self.M @ lo           # (u, v) = M (s, t) + origin
+        self.wcs = (None if src.wcs is None else
+                    turned_wcs(src.wcs, *src.to_grid(), self.M, self.origin,
+                               self.height))
+        self.tag = '_'.join(
+            ([{'icrs': 'northup'}.get(north_up, f'{north_up}up')]
+             if north_up else []) + ([f'turn{turn:g}'] if turn else []))
+        self.name = src.name + (f'_{self.tag}' if self.tag else '')
+        how = ' and '.join(
+            ([{'icrs': 'north up'}.get(north_up, f'{north_up} north up')]
+             if north_up else [])
+            + ([f'turned {turn:g}° counterclockwise'] if turn else []))
+        self.title = src.title + (f'  |  {how}' if how else '')
+        _log(f"{src.name}: {how or 'not turned'}: {src.width}x{src.height} → "
+             f"{self.width}x{self.height} px")
+
+    def _near_uv(self, near):
+        """(u, v) of the --near position on the source's picture."""
+        x, y = self.src.mp.grid.to_pixel([near[0]], [near[1]])
+        x0, y1 = self.src.to_grid()
+        return float(x[0]) - x0 + 0.5, y1 - 0.5 - float(y[0])
+
+    def _spool(self):
+        """The source's whole picture in `pic` + the first and last column
+        with data of every row."""
+        import tempfile
+        import weakref
+        src = self.src
+        w, h = src.width, src.height
+        shape = (h, w) + (() if src.bands == 1 else (src.bands,))
+        if np.prod(shape) > HALF_IN_RAM:
+            tmp = tempfile.mkdtemp(prefix='roman_zoom_turn_')
+            self._gone = weakref.finalize(self, shutil.rmtree, tmp, True)
+            self.pic = np.lib.format.open_memmap(
+                os.path.join(tmp, 'pic.npy'), mode='w+', dtype=np.uint8,
+                shape=shape)
+        else:
+            self.pic = np.empty(shape, np.uint8)
+        first, last = np.full(h, w), np.full(h, -1)
+        for r0 in range(0, h, STRIP_TILES * TILE):
+            r1 = min(r0 + STRIP_TILES * TILE, h)
+            a = self.pic[r0:r1] = src.read(r0, r1)
+            if isinstance(src, ImageSource):    # no "no data" in a picture
+                first[r0:r1], last[r0:r1] = 0, w - 1
+                continue
+            m = a != BG if a.ndim == 2 else np.any(a != BG, axis=2)
+            has = m.any(axis=1)
+            first[r0:r1][has] = m.argmax(axis=1)[has]
+            last[r0:r1][has] = w - 1 - m[:, ::-1].argmax(axis=1)[has]
+        self._rows = np.nonzero(last >= 0)[0]
+        self._first, self._last = first[self._rows], last[self._rows] + 1
+
+    def _extent(self):
+        """Whole-pixel bounds (lo, hi) of the data in turned coordinates."""
+        r = self._rows
+        if not r.size:
+            raise ValueError(f"{self.src.name}: no data to turn")
+        uv = np.concatenate([np.stack([c, rr]) for c in (self._first, self._last)
+                             for rr in (r, r + 1)], axis=1)
+        st = self.F @ uv
+        return np.floor(st.min(1) + 1e-6), np.ceil(st.max(1) - 1e-6)
+
+    def _block(self, s0, s1, t0, t1):
+        """Turned pixels [t0, t1) x [s0, s1), or None when all background."""
+        from scipy.ndimage import affine_transform
+        M, h, w = self.M, *self.pic.shape[:2]
+        c = (M @ np.array([[s0, s1, s0, s1], [t0, t0, t1, t1]], float)
+             + self.origin[:, None])
+        # the spline coefficients of a pixel reach ~10 px (0.27 per px), so
+        # with this margin neighbouring blocks agree
+        m = 16
+        u0, v0 = (max(int(math.floor(x)) - m, 0) for x in c.min(1))
+        u1 = min(int(math.ceil(c[0].max())) + m, w)
+        v1 = min(int(math.ceil(c[1].max())) + m, h)
+        if u1 <= u0 or v1 <= v0:
+            return None
+        crop = np.asarray(self.pic[v0:v1, u0:u1])
+        if np.all(crop == BG):
+            return None
+        # pixel centres, (row, column) order
+        o = M @ np.array([s0 + 0.5, t0 + 0.5]) + self.origin - (u0 + 0.5, v0 + 0.5)
+        exact = np.all(M == np.round(M)) and np.allclose(o, np.round(o), atol=1e-6)
+        if exact:
+            o = np.round(o)
+        out = [affine_transform(
+            b if exact else b.astype(np.float32), M[::-1, ::-1], offset=o[::-1],
+            output_shape=(t1 - t0, s1 - s0), order=0 if exact else 3,
+            mode='constant', cval=BG)
+            for b in ([crop] if self.bands == 1 else np.moveaxis(crop, 2, 0))]
+        a = out[0] if self.bands == 1 else np.stack(out, axis=2)
+        return a if exact else np.clip(a + 0.5, 0, 255).astype(np.uint8)
+
+    def read(self, r0, r1):
+        shape = () if self.bands == 1 else (self.bands,)
+        out = np.full((r1 - r0, self.width) + shape, BG, np.uint8)
+        boxes = [(s, min(s + self.BLOCK, self.width), t, min(t + self.BLOCK, r1))
+                 for t in range(r0, r1, self.BLOCK)
+                 for s in range(0, self.width, self.BLOCK)]
+        with ThreadPoolExecutor(self.workers) as pool:
+            for (s0, s1, t0, t1), a in zip(
+                    boxes, pool.map(lambda b: self._block(*b), boxes)):
+                if a is not None:
+                    out[t0 - r0:t1 - r0, s0:s1] = a
+        return out
+
+    def colorbar(self):
+        return self.src.colorbar()
+
+    def to_grid(self):
+        return 0, self.height
+
+    def outlines(self):
+        out = {}
+        for sca, (u, v) in self.src.outlines().items():
+            s, t = self.F @ (np.array([u, v], float) - self.origin[:, None])
+            out[sca] = (s.tolist(), t.tolist())
+        return out
+
+    def native(self):
+        """[a, b, c, d, e, f]: the source's 0-based grid pixel shown at
+        picture position (s, t) = (a s + b t + c, d s + e t + f)."""
+        x0, y1 = self.src.to_grid()
+        (a, b), (d, e) = self.M
+        return [float(v) for v in (a, b, self.origin[0] + x0 - 0.5,
+                                   -d, -e, y1 - 0.5 - self.origin[1])]
+
+    def local_cd(self):
+        """Pixel scale matrix at the centre of the picture, for the compass
+        (the WCS's own is at its reference point, which can be degrees away)."""
+        n, e = sky_axes(self.wcs, 0, self.height, self.width / 2.0,
+                        self.height / 2.0)
+        return np.linalg.inv(np.array([[e[0], n[0]], [-e[1], -n[1]]]))
+
+    def tiff_meta(self):
+        meta = dict(self.src.tiff_meta()) if hasattr(self.src, 'tiff_meta') else {}
+        meta['turned'] = self.tag
+        return meta
+
+
 def open_source(path, *, near=None, radius_arcmin=0.0, clip_to_scas=False,
                 display=None, hdu=None):
     """MosaicSource for a roman-mosaic folder (or its tiles/), FitsSource
@@ -1053,6 +1335,7 @@ def hips_candidates(src, zdir, final_dir=None) -> list:
     <mosaic>/<label>[_<display tag>]_hips, as roman-mosaic / roman-hips
     write it. Checked by the page (over http only), not here: roman-mosaic
     makes the HiPS after the zoom."""
+    src = getattr(src, 'src', src)          # a turned one: same sky
     if not isinstance(src, MosaicSource):
         return []
     from roman_mosaic import _display_tag
@@ -1209,7 +1492,10 @@ function describe(u, v) {
   const z = map.getZoom(), per = Math.pow(2, C.zmax - z);
   let s;
   if (C.wcs) {
-    const x = C.x0 + u - 0.5, y = C.y1 - 0.5 - v, rd = pix2world(x, y);
+    const rd = pix2world(C.x0 + u - 0.5, C.y1 - 0.5 - v), n = C.native;
+    // a turned picture: the pixel of the mosaic or file it was made from
+    const x = n ? n[0] * u + n[1] * v + n[2] : C.x0 + u - 0.5;
+    const y = n ? n[3] * u + n[4] * v + n[5] : C.y1 - 0.5 - v;
     s = "RA " + rd[0].toFixed(5) + "  Dec " + (rd[1] >= 0 ? "+" : "") + rd[1].toFixed(5) +
         "\n   " + sexa(rd[0], true) + "  " + sexa(rd[1], false) +
         "\nx " + x.toFixed(1) + "  y " + y.toFixed(1) + "  (0-based, " + C.pixname + ")";
@@ -1557,15 +1843,19 @@ def write_html(path, src, *, zmax, ext, tool, overlay=None, hips=()):
     panel); `hips`: relative URLs of the mosaic's HiPS to try first."""
     x0, y1 = src.to_grid()
     w = src.wcs
+    turned = isinstance(src, TurnedSource)
+    base = src.src if turned else src
     cfg = dict(
         title=src.title, width=src.width, height=src.height, zmax=zmax,
         tile=TILE, ext=ext, tool=tool, x0=x0, y1=y1, wcs=_wcs_json(w),
-        pixname=('mosaic grid' if isinstance(src, MosaicSource)
+        native=src.native() if turned else None,
+        pixname=('mosaic grid' if isinstance(base, MosaicSource)
                  else 'FITS array'),
         scale=(None if w is None else
                round(abs(np.linalg.det(w.pixel_scale_matrix)) ** 0.5 * 3600, 5)),
         colorbar=src.colorbar(),
-        compass=None if w is None else _compass_png(w.pixel_scale_matrix),
+        compass=None if w is None else _compass_png(
+            src.local_cd() if turned else w.pixel_scale_matrix),
         aladin=dict(js=ALADIN_JS, js_module=ALADIN_JS_NPM,
                     simbad_tap=list(SIMBAD_TAP),
                     simbad_hips=SIMBAD_HIPS, gaia=list(GAIA_VIZIER),
@@ -1659,20 +1949,23 @@ def export(path_or_src, *, formats=('html',), out_dir=None, name=None,
            near=None, radius_arcmin=0.0, clip_to_scas=False, display=None,
            hdu=None, tile_format='jpg', quality=90, workers=4,
            tool='roman-zoom', work_dir=None, dest=None,
-           archive='tar', overlay_px=OVERLAY_PX) -> dict:
+           archive='tar', overlay_px=OVERLAY_PX, turn=0.0,
+           north_up=None) -> dict:
     """Write the deep-zoom products of one input (see the module doc).
     With `work_dir` (or `dest`) everything is built in a private folder under
     `work_dir` (default `default_work_dir()`), the html folder is packed into
     one `<name>_zoom.tar` (`archive` 'tgz': .tar.gz), and the files go to
     `dest` (s3://bucket/prefix or a folder; default the usual out_dir); the
     scratch folder is removed once they have arrived.
+    `turn` / `north_up`: turn the picture first (`TurnedSource`).
     Returns {format: path}."""
     if work_dir is None and dest is None:
         return _export(path_or_src, formats=formats, out_dir=out_dir,
                        name=name, near=near, radius_arcmin=radius_arcmin,
                        clip_to_scas=clip_to_scas, display=display, hdu=hdu,
                        tile_format=tile_format, quality=quality,
-                       workers=workers, tool=tool, overlay_px=overlay_px)
+                       workers=workers, tool=tool, overlay_px=overlay_px,
+                       turn=turn, north_up=north_up)
     import tempfile
     base = work_dir or default_work_dir()
     os.makedirs(base, exist_ok=True)
@@ -1685,6 +1978,7 @@ def export(path_or_src, *, formats=('html',), out_dir=None, name=None,
                         clip_to_scas=clip_to_scas, display=display, hdu=hdu,
                         tile_format=tile_format, quality=quality,
                         workers=workers, tool=tool, overlay_px=overlay_px,
+                        turn=turn, north_up=north_up,
                         _src_dir=src_dir, _final_dir=dest or out_dir or '')
         dest = dest or out_dir or src_dir['out_dir']
         out = {}
@@ -1708,8 +2002,8 @@ def export(path_or_src, *, formats=('html',), out_dir=None, name=None,
 def _export(path_or_src, *, formats=('html',), out_dir=None, name=None,
             near=None, radius_arcmin=0.0, clip_to_scas=False, display=None,
             hdu=None, tile_format='jpg', quality=90, workers=4,
-            tool='roman-zoom', overlay_px=OVERLAY_PX, _src_dir=None,
-            _final_dir=None) -> dict:
+            tool='roman-zoom', overlay_px=OVERLAY_PX, turn=0.0,
+            north_up=None, _src_dir=None, _final_dir=None) -> dict:
     import time
     t0 = time.perf_counter()
     if 'tiff' in formats:
@@ -1721,12 +2015,17 @@ def _export(path_or_src, *, formats=('html',), out_dir=None, name=None,
     src = (path_or_src if hasattr(path_or_src, 'read') else
            open_source(path_or_src, near=near, radius_arcmin=radius_arcmin,
                        clip_to_scas=clip_to_scas, display=display, hdu=hdu))
-    if name is None:
+    auto_name = name is None
+    if auto_name:
         name = src.name
         if isinstance(src, _Stretched):
             from roman_mosaic import _display_tag
             tag = _display_tag(display)
             name += f'_{tag}' if tag else ''
+    if turn or north_up:
+        src = TurnedSource(src, turn=turn, north_up=north_up, near=near,
+                           radius_arcmin=radius_arcmin, workers=workers)
+        name += f'_{src.tag}' if auto_name and src.tag else ''
     if _src_dir is not None:
         _src_dir['out_dir'] = src.out_dir
     out_dir = out_dir or src.out_dir
@@ -1756,9 +2055,10 @@ def _export(path_or_src, *, formats=('html',), out_dir=None, name=None,
         meta = {'title': src.title, 'tool': tool}
         if src.wcs is not None:
             meta['wcs'] = dict(picture_wcs(src.wcs, *src.to_grid()).to_header())
-        if isinstance(src, _Stretched):
-            meta.update(unit=src.unit, lo=src.lo, hi=src.hi,
-                        stretch=src.display['stretch'])
+        base = getattr(src, 'src', src)
+        if isinstance(base, _Stretched):
+            meta.update(unit=base.unit, lo=base.lo, hi=base.hi,
+                        stretch=base.display['stretch'])
         if hasattr(src, 'tiff_meta'):
             meta.update(src.tiff_meta())
         tiff_desc = json.dumps(meta)
@@ -1790,7 +2090,7 @@ def _export(path_or_src, *, formats=('html',), out_dir=None, name=None,
                    overlay=overlay,
                    hips=hips_candidates(src, zdir, src.out_dir
                                         if _final_dir == '' else _final_dir))
-        scheme = getattr(src, 'scheme', None)
+        scheme = getattr(getattr(src, 'src', src), 'scheme', None)
         if scheme is not None:      # the colour settings used, for a rerun
             with open(os.path.join(os.path.dirname(out['html']),
                                    'pixel_clarity_color.json'), 'w') as f:
@@ -1893,6 +2193,10 @@ Examples:
   # the folders holding them, or the mosaic / HiPS folders themselves
   roman-zoom --color-json mosaic_color.json <out-dir> --format html,tiff
 
+  # North up; or as turned in Pixel Clarity (25 deg in its turn button)
+  roman-zoom <out-dir>/<label> --north-up
+  roman-zoom --color-json mosaic_color.json <out-dir> --north-up --turn 25
+
   # A roman-color RGB PNG or a roman-fits stack SCA
   roman-zoom rgb_full.png
   roman-zoom stack/sca_04.fits
@@ -1913,6 +2217,17 @@ Examples:
                    default=None, help='Mosaic: only a box around this position.')
     p.add_argument('--radius', type=float, default=0.0, metavar='ARCMIN',
                    help='--near: half-width of the box (default: half an SCA).')
+    p.add_argument('--north-up', nargs='?', const='icrs', default=None,
+                   choices=FRAMES, metavar='FRAME',
+                   help='Turn the picture so north is up and east to the '
+                        'left: icrs (RA/Dec, default), galactic or ecliptic. '
+                        'Default: as the pixels lie (a mosaic: along the '
+                        'detectors).')
+    p.add_argument('--turn', type=float, default=0.0, metavar='DEG',
+                   help='Turn the picture counterclockwise by DEG, after '
+                        '--north-up. The number in Pixel Clarity\'s turn '
+                        'button: for a HiPS there, which starts north up, '
+                        'use --north-up --turn DEG.')
     p.add_argument('--clip-to-scas', action='store_true',
                    help="Mosaic: blank everything outside the first "
                         "exposure's SCA outlines.")
@@ -1979,6 +2294,10 @@ Examples:
                                     near=args.near, radius_arcmin=args.radius,
                                     all_overlap=args.all_overlap,
                                     usm=usm)
+            if args.turn or args.north_up:
+                src = TurnedSource(src, turn=args.turn, north_up=args.north_up,
+                                   near=args.near, radius_arcmin=args.radius,
+                                   workers=args.zoom_workers)
             if 'png' in formats:
                 od = args.out_dir or src.out_dir
                 os.makedirs(od, exist_ok=True)
@@ -2007,6 +2326,10 @@ Examples:
                                   radius_arcmin=args.radius,
                                   shift=not args.no_shift,
                                   stretch=args.stretch)
+            if args.turn or args.north_up:
+                src = TurnedSource(src, turn=args.turn, north_up=args.north_up,
+                                   near=args.near, radius_arcmin=args.radius,
+                                   workers=args.zoom_workers)
             export(src, formats=formats, out_dir=args.out_dir, name=args.name,
                    tile_format=args.tile_format, quality=args.quality,
                    workers=args.zoom_workers,
@@ -2023,6 +2346,7 @@ Examples:
             export(path, formats=formats, out_dir=args.out_dir, name=args.name,
                    near=args.near, radius_arcmin=args.radius,
                    clip_to_scas=args.clip_to_scas,
+                   turn=args.turn, north_up=args.north_up,
                    display=display_from_args(args), hdu=args.hdu,
                    tile_format=args.tile_format, quality=args.quality,
                    workers=args.zoom_workers,
