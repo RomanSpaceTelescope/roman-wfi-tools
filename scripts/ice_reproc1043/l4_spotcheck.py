@@ -21,7 +21,8 @@ COLS = ['aper04_flux', 'aper08_flux', 'aper16_flux', 'psf_flux', 'kron_flux']
 
 
 def cat(d, sca):
-    f = glob.glob(f'{d}/l2/*_wfi{sca:02d}_*_cat.parquet')
+    # <exp>/l4/ (in <exp>/l2/ before issue #242)
+    f = [c for sub in ('l4', 'l2') for c in glob.glob(f'{d}/{sub}/*_wfi{sca:02d}_*_cat.parquet')]
     if not f:
         return None
     t = pd.read_parquet(f[0])
