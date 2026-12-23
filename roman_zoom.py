@@ -254,15 +254,17 @@ class RGBMosaicSource:
 
     def _measure_shift(self, ch, size=2048):
         """(dy, dx) whole grid pixels to add to `ch`'s coordinates, from
-        the central `size` px of the first exposure's middle SCA."""
+        the central `size` px of the first exposure's middle SCA, or of the
+        picture when that lies outside the grid (a mosaic cropped with
+        roman-mosaic --near keeps the outlines of the whole exposure)."""
         from roman_color import _mosaic_shift
         ref = self.mp
         fp = ref.footprint
         if fp:
             cx = np.mean([np.mean(x) for x, _ in fp.values()])
             cy = np.mean([np.mean(y) for _, y in fp.values()])
-        else:
-            cx, cy = ref.grid.nx / 2.0, ref.grid.ny / 2.0
+        if not fp or not (0 <= cx < ref.grid.nx and 0 <= cy < ref.grid.ny):
+            cx, cy = (self.box[0] + self.box[1]) / 2, (self.box[2] + self.box[3]) / 2
         h = size // 2
         box = (max(0, int(cx) - h), min(ref.grid.nx, int(cx) + h),
                max(0, int(cy) - h), min(ref.grid.ny, int(cy) + h))

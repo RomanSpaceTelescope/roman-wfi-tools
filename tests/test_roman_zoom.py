@@ -289,3 +289,23 @@ def test_export_turned(tmp_path):
     assert len(cfg['native']) == 6 and 'north up' in cfg['title']
     plain = open(Z.export(p, formats=('html',), out_dir=str(tmp_path))['html']).read()
     assert '"native": null' in plain
+
+
+@pytest.mark.parametrize('off', [(0, 0), (-8000, -60000), (9000, 300)])
+def test_rgb_shift_of_a_cropped_mosaic(tmp_path, off):
+    """`roman-mosaic --near` cuts the grid but keeps the first exposure's
+    outlines, whose middle can then lie far outside: the offset between the
+    filters is measured in the picture all the same."""
+    from test_roman_pixclarity import make_mosaic, sky, tan_wcs
+    w = tan_wcs(400, 400)
+    dirs = []
+    for ch, (dy, dx) in (('F062', (0, 0)), ('F106', (0, 0)), ('F184', (3, -2))):
+        img = np.roll(sky(w, 400, 400, seed=1), (dy, dx), (0, 1))
+        dirs.append(make_mosaic(str(tmp_path), f'filter_{ch}', ch, img, w))
+    p = os.path.join(dirs[0], 'mosaic_footprint.csv')
+    rows = [r.split(',') for r in open(p).read().split()[1:]]
+    with open(p, 'w') as f:
+        f.write('sca,x,y\n' + ''.join(
+            f'{s},{float(x) + off[0]},{float(y) + off[1]}\n' for s, x, y in rows))
+    src = Z.RGBMosaicSource(*dirs)
+    assert src.shifts == {'blue': (0, 0), 'green': (0, 0), 'red': (-3, 2)}
