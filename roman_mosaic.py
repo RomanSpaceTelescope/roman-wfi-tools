@@ -670,6 +670,163 @@ class IceCorrection:
                 f'{self.n}x{self.n} cells per SCA, flat F_nu')
 
 
+V5_ICE_ROOT = ('/mnt/smdc-rom-com-ops/rrn-ops/activities/car-190-rcs-spectro-trending/'
+               'ice_response_model')
+FLAT_MEDIANS_DEFAULT = ('s3-nexus/01043/reproc_nozp_noflat_20261207/01043/analysis/'
+                        'flat_medians/flat_medians.csv')
+
+
+class IceV5Gray:
+    """--ice-correction v5*: per input SCA, the factor
+        g = ice_norm x P(t_ref) / P(t_exp)
+    ice_norm: the CRDS flat's ice renormalisation (flat = P x L x ice_norm, so
+      L2 flux ~ S P / ice_norm; x ice_norm strips it). Taken from the flat
+      named in the L2 header (FLATREF), else the flat in force at the
+      exposure start, from --ice-flats (scripts/ice_reproc1043/flat_medians.py).
+    P: car-190 v5.x (constrained nuisance) band response relative to no ice,
+      gray term included, for a flat F_nu source ('gray' correction: one
+      factor for every SED), on n x n cells per SCA, bilinear onto pixels.
+      Cells the model marks unreportable take the SCA median.
+    Corrected flux = S P(t_ref): every input brought to the ice state at t_ref
+    (notes/supermosaic1084_ice_v5_2026-12-23.md)."""
+
+    def __init__(self, version, ref_time, flats=None, n=32, strip_norm=True):
+        import importlib
+        import pandas as pd
+        d = os.path.join(V5_ICE_ROOT, version)
+        if not os.path.isdir(d):
+            raise ValueError(f'no ice model release {d}')
+        sys.path.insert(0, d)
+        rel = importlib.import_module('ice_response.release')
+        ph = importlib.import_module('ice_response.photometry')
+        self.gr = importlib.import_module('ice_response.grid')
+        self.m = rel.open_release(version, nuisance='constrained', extrapolate='allow')
+        self.bt = ph.BandTool(self.m)
+        self.version, self.n, self.strip_norm = version, int(n), bool(strip_norm)
+        self.ref_time = np.datetime64(str(ref_time).replace('Z', ''), 's')
+        self.flats = None
+        if strip_norm:
+            path = flats or FLAT_MEDIANS_DEFAULT
+            fl = pd.read_csv(path, parse_dates=['useafter']).sort_values('useafter')
+            self.flats_path = os.path.abspath(path)
+            self.flats = fl
+            self.norm_by_file = dict(zip(fl.file, fl.ice_norm.astype(float)))
+        self._w, self._cache = {}, {}
+
+    mid_time = staticmethod(IceCorrection.mid_time)
+
+    def ice_norm(self, inp):
+        """(ice_norm, flat file, how found) of one input SCA."""
+        filt = str(inp.exp.optical_element).upper()
+        name = ''
+        if inp.header is not None:
+            name = str(inp.header.get('FLATREF', '') or '')
+        if name in self.norm_by_file:
+            return self.norm_by_file[name], name, 'header'
+        t = np.datetime64(str(inp.exp.exposure_start_time).replace('Z', '')[:26], 's')
+        f = self.flats[(self.flats.sca == int(inp.sca)) & (self.flats['filter'] == filt)
+                       & (self.flats.useafter.values <= t)]
+        if not len(f):
+            raise ValueError(f'SCA {inp.sca} {filt} at {t}: no flat in {self.flats_path}'
+                             + (f' (header flat {name})' if name else ''))
+        r = f.iloc[-1]
+        return float(r.ice_norm), r.file, ('time lookup' + (f'; header {name} not in table' if name else ''))
+
+    def _weights(self, sca, filt):
+        key = (int(sca), filt)
+        if key not in self._w:
+            ea = self.bt.effective_area(int(sca))
+            lo, hi = ea.support(filt)
+            lam = self.bt.lam[(self.bt.lam >= lo) & (self.bt.lam <= hi)]
+            self._w[key] = (lam, ea.at(filt, lam) / lam)      # flat F_nu: photons x area
+        return self._w[key]
+
+    def _map(self, sca, filt, t):
+        key = (int(sca), filt, str(t))
+        if key not in self._cache:
+            n = self.n
+            c = (np.arange(n) + 0.5) * (SCA_SIZE / n) - 0.5      # science px, cell centres
+            X, Y = np.meshgrid(c, c)
+            xf, yf = self.gr.science_to_full(X.ravel(), Y.ravel())
+            s = np.full(xf.size, int(sca))
+            lam, W = self._weights(sca, filt)
+            R = self.m.response(s, xf, yf, [str(t)], lam, gray=True)[:, 0, :]
+            P = (R * W[None, :]).sum(1) / W.sum()
+            ok = self.m.native.reportable[self.m.superpixel(s, xf, yf)] & np.isfinite(P)
+            P = np.where(ok, P, np.median(P[ok]) if ok.any() else 1.0)
+            self._cache[key] = (c, P.reshape(n, n))
+        return self._cache[key]
+
+    def factor(self, inp):
+        """(full-resolution factor on inp.data's pixels, its median)."""
+        from scipy.ndimage import map_coordinates
+        filt = str(inp.exp.optical_element).upper()
+        c, pr = self._map(inp.sca, filt, self.ref_time)
+        _, pt = self._map(inp.sca, filt, self.mid_time(inp.exp))
+        g = pr / pt
+        norm, flat, how = (self.ice_norm(inp) if self.strip_norm else (1.0, '', 'off'))
+        g = g * norm
+        ny, nx = inp.data.shape
+        x0, y0 = inp.origin
+        step = c[1] - c[0]
+        iy = (np.arange(y0, y0 + ny) - c[0]) / step
+        ix = (np.arange(x0, x0 + nx) - c[0]) / step
+        Y, X = np.meshgrid(iy, ix, indexing='ij')
+        full = map_coordinates(g, [Y, X], order=1, mode='nearest')
+        _log(f"  {inp.exp.visit_id}/{inp.exp.exposure} SCA {inp.sca:02d}: ice_norm "
+             f"{norm:.4f} ({flat}, {how}), P(ref)/P(exp) median {np.median(pr / pt):.4f}")
+        return full.astype(np.float32), float(np.median(g))
+
+    def describe(self):
+        s = (f'car-190 ice model {self.version} (constrained, gray, flat F_nu), '
+             f'P(t_ref={self.ref_time}) / P(t_exp), {self.n}x{self.n} cells per SCA')
+        if self.strip_norm:
+            s += f'; CRDS ice_norm stripped (x ice_norm, table {self.flats_path})'
+        return s
+
+
+def parse_edge_trim_sca(specs):
+    """--edge-trim-sca SCA:PX[:FILTER[:VISIT]] (repeatable) -> list of
+    (sca, FILTER or None, visit prefix or None, px). VISIT is a prefix of the
+    19-digit visit id (leading 'r' / zeros ignored), e.g. 0108413001001001 =
+    every visit of 1084 plan 13 observation 001."""
+    out = []
+    for spec in specs or []:
+        parts = str(spec).split(':')
+        if len(parts) not in (2, 3, 4):
+            raise ValueError(f'--edge-trim-sca {spec!r}: SCA:PX[:FILTER[:VISIT]]')
+        sca, px = int(parts[0]), int(parts[1])
+        if not (1 <= sca <= 18) or px < 0:
+            raise ValueError(f'--edge-trim-sca {spec!r}: SCA 1-18, PX >= 0')
+        filt = parts[2].upper() if len(parts) >= 3 and parts[2] else None
+        visit = _visit_key(parts[3]) if len(parts) == 4 and parts[3] else None
+        out.append((sca, filt, visit, px))
+    return out
+
+
+def _visit_key(v) -> str:
+    """Visit id as a 19-digit string (MAST tables drop the leading zero)."""
+    v = str(v).strip().lstrip('rR')
+    return v.zfill(19) if len(v) == 18 and v.isdigit() else v
+
+
+EDGE_TRIM_SCA = []        # set by main from --edge-trim-sca
+
+
+def _edge_trim_for(inp, n: int) -> int:
+    """The edge trim of one input: the larger of --edge-trim and every
+    --edge-trim-sca entry matching its SCA (filter, visit)."""
+    if not EDGE_TRIM_SCA:
+        return n
+    f = str(getattr(inp.exp, 'optical_element', '') or '').upper()
+    vid = _visit_key(getattr(inp.exp, 'visit_id', '') or '')
+    for sca, filt, visit, px in EDGE_TRIM_SCA:
+        if (sca == int(inp.sca) and filt in (None, f)
+                and (visit is None or vid.startswith(visit))):
+            n = max(n, px)
+    return n
+
+
 def zp_correction_from_args(path, disabled, flat=None):
     """The ZpCorrection for the CLI options (None = off). With a flat
     correction the per-SCA part is left to it ('level' mode)."""
@@ -736,6 +893,7 @@ def _prepare(inp, mjy: bool, sky: str, edge_trim: int = 0, feather: int = 0,
     subtraction. Returns (photcal or None, sky level subtracted, in output
     units, k, dmag). DN/s inputs (no PHOTMJSR) are not corrected: the table
     is relative to CRDS photom."""
+    edge_trim = _edge_trim_for(inp, edge_trim)
     _trim_edges(inp, edge_trim)
     _feather(inp, feather, edge_trim)
     cal = _photcal(inp) if mjy else None
@@ -755,7 +913,7 @@ def _prepare(inp, mjy: bool, sky: str, edge_trim: int = 0, feather: int = 0,
             inp.data *= g
             inp.var *= g * g
             inp.weight /= gmed * gmed      # scalar per input (roman_stack)
-            _log(f"  SCA {inp.sca:02d}: ice factor P(ref)/P(exp) median "
+            _log(f"  SCA {inp.sca:02d}: ice factor median "
                  f"{gmed:.4f} (range {g.min():.4f}-{g.max():.4f})")
     level = 0.0
     if sky == 'match':
@@ -987,7 +1145,8 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                 skies.append(level)
                 if store is not None:
                     store.add(res, inp.weight, row,
-                              None if add is res else add)
+                              None if add is res else add,
+                              stars=_input_sat_stars(inp))
             row.pop('out_sca', None)
             if clean is not None:
                 row.update(clean.row_for(exp, inp.sca))
@@ -1480,7 +1639,7 @@ class _OverlapStore:
             os.makedirs(self.dir, exist_ok=True)
         self.items = []
 
-    def add(self, res, weight: float, row: dict, added=None):
+    def add(self, res, weight: float, row: dict, added=None, stars=None):
         """`res`: the bilinear resampling (block values for the sky solve);
         `added`: what went into the accumulators when it differs (drizzle),
         saved instead of `res` so corrections apply to the right pixels."""
@@ -1507,7 +1666,423 @@ class _OverlapStore:
             val = np.where(sb >= _OVERLAP_MIN_COVER * b * b, sa / sb,
                            np.nan).astype(np.float32)
         self.items.append(dict(path=path, ys=sv[0], xs=sv[1], w=float(weight),
-                               row=row, by=by, bx=bx, val=val, g=1.0, o=0.0))
+                               row=row, by=by, bx=bx, val=val, g=1.0, o=0.0,
+                               stars=stars))
+
+
+SKY_MASK_PX_PER_ROOT = 4.0   # --sky-mask-scale: radius per √n_sat, SCA px
+SKY_MASK_RMIN_PX = 40.0      # --sky-mask-rmin: smallest radius, SCA px
+_SCA_PIX_ARCSEC = 0.11
+
+
+def halo_exclude(store, acc, scale=SKY_MASK_PX_PER_ROOT,
+                 rmin=SKY_MASK_RMIN_PX, factor=1.0, min_cover=0.5,
+                 fill=False, rbin=16):
+    """--halo-exclude: take each input OUT of the mosaic inside the halo
+    zone of its own saturated stars (r = factor·max(rmin, scale·√n_sat)
+    SCA px), wherever the other inputs still give at least `min_cover`
+    of a full input's weight there; elsewhere it stays. The halo is
+    (mostly) light the star's own detector records, so the inputs where
+    the star is off the detector show the sky without it. Run after
+    `sky_overlap` (offsets and gains applied), from the saved windows.
+    Inputs are taken brightest star first, so the last cover of a pixel
+    is never removed.
+
+    `fill` (--halo-fill): where an input had to stay (no other cover), its
+    halo is taken off with the star's measured radial profile H(r): the
+    median over the star's inputs of (input − halo-free mosaic) where they
+    were removed, in `rbin`-px rings round the input's brightest star.
+    Nothing else is modelled: no PSF, no core, no spikes."""
+    G = acc.grid
+    gscale = float(np.sqrt(abs(np.linalg.det(G.wcs.pixel_scale_matrix)))) * 3600.0
+    todo = [it for it in store.items if it.get('stars') is not None
+            and len(it['stars']) and it['path'] is not None]
+    todo.sort(key=lambda it: -float(np.max(it['stars'][:, 2])))
+    removed = kept = 0
+    info = []          # (it, (ys, xs) of the zone box, ok, stay, star key, cx, cy)
+    b = OVERLAP_BIN
+    left_blocks = []   # (by0, bx0, block mask) of every input's no-other-cover pixels
+    for it in todo:
+        st = it['stars']
+        x, y = G.to_pixel(st[:, 0], st[:, 1])
+        x, y = np.asarray(x, float), np.asarray(y, float)
+        r = (factor * np.maximum(rmin, scale * np.sqrt(st[:, 2]))
+             * _SCA_PIX_ARCSEC / gscale)
+        ys, xs = it['ys'], it['xs']
+        hit = ((x + r > xs.start) & (x - r < xs.stop)
+               & (y + r > ys.start) & (y - r < ys.stop))
+        if not hit.any():
+            continue
+        # zone bounding box inside the window (keeps memory per input small)
+        bx0 = max(xs.start, int(np.floor((x - r)[hit].min())))
+        bx1 = min(xs.stop, int(np.ceil((x + r)[hit].max())) + 1)
+        by0 = max(ys.start, int(np.floor((y - r)[hit].min())))
+        by1 = min(ys.stop, int(np.ceil((y + r)[hit].max())) + 1)
+        zy, zx = slice(by0, by1), slice(bx0, bx1)
+        wy = slice(by0 - ys.start, by1 - ys.start)
+        wx = slice(bx0 - xs.start, bx1 - xs.start)
+        zone = np.zeros((by1 - by0, bx1 - bx0), bool)
+        for cx, cy, rr in zip(x[hit], y[hit], r[hit]):
+            # each disk on its own sub-box (hundreds of stars per input)
+            sy0 = max(by0, int(np.floor(cy - rr))); sy1 = min(by1, int(np.ceil(cy + rr)) + 1)
+            sx0 = max(bx0, int(np.floor(cx - rr))); sx1 = min(bx1, int(np.ceil(cx + rr)) + 1)
+            if sy1 <= sy0 or sx1 <= sx0:
+                continue
+            yy, xx = np.ogrid[sy0:sy1, sx0:sx1]
+            zone[sy0 - by0:sy1 - by0, sx0 - bx0:sx1 - bx0] |= (
+                (xx - cx) ** 2 + (yy - cy) ** 2 < rr * rr)
+        if not zone.any():
+            continue
+        ab = np.load(it['path'], mmap_mode='r')
+        A, B, C = (np.asarray(ab[k][wy, wx]) for k in range(3))
+        del ab
+        W = np.float32(it['w'])
+        sw = np.asarray(acc.sum_w[zy, zx])
+        rest = sw - W * B
+        ok = zone & (B > 0) & (rest >= np.float32(min_cover) * W)
+        stay = zone & (B > 0) & ~ok
+        kept += int(stay.sum())
+        if stay.any():
+            oy, ox = by0 % b, bx0 % b
+            h, w = stay.shape
+            nby, nbx = -(-(oy + h) // b), -(-(ox + w) // b)
+            pad = np.zeros((nby * b, nbx * b), bool)
+            pad[oy:oy + h, ox:ox + w] = stay
+            kk = int(np.argmax(st[:, 2] * hit))
+            left_blocks.append((by0 // b, bx0 // b,
+                                pad.reshape(nby, b, nbx, b).mean(axis=(1, 3)) > 0.5,
+                                float(x[kk]), float(y[kk]), float(r[kk])))
+        k = int(np.argmax(st[:, 2] * hit))
+        key = (int(round(x[k] / 20)), int(round(y[k] / 20)))
+        info.append((it, zy, zx, wy, wx, ok, stay, key, x[k], y[k]))
+        if not ok.any():
+            continue
+        removed += int(ok.sum())
+        g, o = np.float32(it['g']), np.float32(it['o'])
+        acc.sum_wd[zy, zx] -= np.where(ok, W * (g * A - o * B), 0)
+        acc.sum_w[zy, zx] = np.where(ok, rest, sw)
+        acc.sum_w2v[zy, zx] -= np.where(ok, W * W * B * C, 0)
+        acc.nexp[zy, zx] -= ok.astype(np.int16)
+        it['row']['halo_excluded_px'] = int(ok.sum())
+    out = dict(n_inputs=len(todo), mpix_removed=removed / 1e6,
+               mpix_kept=kept / 1e6, n_filled_stars=0, mpix_filled=0.0,
+               left_blocks=left_blocks, info=info)
+    if fill and kept:
+        # pass 2: H(r) per star from the removed pixels (input − mosaic)
+        samples = {}
+        for it, zy, zx, wy, wx, ok, stay, key, cx, cy in info:
+            if not ok.any():
+                continue
+            ab = np.load(it['path'], mmap_mode='r')
+            A, B = np.asarray(ab[0][wy, wx]), np.asarray(ab[1][wy, wx])
+            del ab
+            m = ok & (B > 0.5)
+            m[1::2, :] = False          # every 4th pixel is plenty
+            m[:, 1::2] = False
+            if not m.any():
+                continue
+            sw = np.asarray(acc.sum_w[zy, zx])[m]
+            mos = np.asarray(acc.sum_wd[zy, zx])[m] / np.where(sw > 0, sw, np.nan)
+            val = (it['g'] * A[m] - it['o'] * B[m]) / B[m]
+            iy, ix = np.nonzero(m)
+            rr = np.hypot(ix + zx.start - cx, iy + zy.start - cy)
+            samples.setdefault(key, []).append((rr, val - mos))
+        prof = {}
+        for key, lst in samples.items():
+            rr = np.concatenate([a for a, _ in lst]); d = np.concatenate([b for _, b in lst])
+            ok_ = np.isfinite(d)
+            rr, d = rr[ok_], d[ok_]
+            if rr.size < 100:
+                continue
+            nb = int(rr.max() // rbin) + 1
+            idx = (rr // rbin).astype(int)
+            H = np.full(nb, np.nan)
+            for b in range(nb):
+                v = d[idx == b]
+                if v.size >= 20:
+                    H[b] = np.median(v)
+            good = np.isfinite(H)
+            if good.sum() < 3:
+                continue
+            rc = (np.arange(nb) + 0.5) * rbin
+            prof[key] = (rc[good], H[good])
+        # pass 3: take H(r) off the inputs that had to stay
+        nfill = 0
+        for it, zy, zx, wy, wx, ok, stay, key, cx, cy in info:
+            if not stay.any() or key not in prof:
+                continue
+            rc, H = prof[key]
+            ab = np.load(it['path'], mmap_mode='r')
+            B = np.asarray(ab[1][wy, wx])
+            del ab
+            yy, xx = np.ogrid[zy.start:zy.stop, zx.start:zx.stop]
+            rr = np.hypot(xx - cx, yy - cy)
+            h = np.interp(rr, rc, H, left=H[0], right=0.0).astype(np.float32)
+            W = np.float32(it['w'])
+            acc.sum_wd[zy, zx] -= np.where(stay, W * B * h, 0)
+            nfill += int(stay.sum())
+            it['row']['halo_filled_px'] = int(stay.sum())
+        out.update(n_filled_stars=len(prof), mpix_filled=nfill / 1e6)
+    acc.flush()
+    return out
+
+
+HALO_MATCH_GMIN, HALO_MATCH_GMAX = 0.8, 1.25
+
+
+def halo_match(store, acc, info, min_blocks=50):
+    """--halo-match: an input that had to stay inside a halo zone (no other
+    cover there) gets its own gain and offset, fitted like --sky overlap-gain
+    against the clean mosaic where it overlaps clean cover: on the input's
+    REMOVED pixels (other inputs, halo-free, cover them), 8x8 blocks,
+    clean = g·input + o with a 3σ clip (`_robust_fit`'s slope fit); then
+    value → g·value + o on its no-other-cover pixels only.
+    Blocks above the clean sky + 3σ (halo, stars) are left out of the fit;
+    a fitted gain outside [HALO_MATCH_GMIN, GMAX] means the halo drove it,
+    and the input then gets an offset only (g = 1) (2026-12-23, job 104901)."""
+    b = OVERLAP_BIN
+    res = []
+    for it, zy, zx, wy, wx, ok, stay, *_ in info:
+        if not stay.any() or not ok.any():
+            continue
+        ab = np.load(it['path'], mmap_mode='r')
+        A, B = np.asarray(ab[0][wy, wx]), np.asarray(ab[1][wy, wx])
+        del ab
+        sw = np.asarray(acc.sum_w[zy, zx]); swd = np.asarray(acc.sum_wd[zy, zx])
+        g0, o0 = np.float32(it['g']), np.float32(it['o'])
+        h, w = ok.shape
+        nby, nbx = h // b, w // b
+        if nby < 2 or nbx < 2:
+            continue
+
+        def blk(a):
+            return a[:nby * b, :nbx * b].reshape(nby, b, nbx, b).sum(axis=(1, 3))
+        okf = ok.astype(np.float32)
+        sB = blk(B * okf)
+        val = blk((g0 * A - o0 * B) * okf)          # input, as stacked
+        with np.errstate(invalid='ignore', divide='ignore'):
+            mos = blk(np.where(sw > 0, swd / sw, 0) * B * okf)  # clean mosaic
+            use = (sB >= 0.9 * b * b) & (blk(okf) >= 0.9 * b * b)
+            xi = (val / sB)[use]; yi = (mos / sB)[use]
+        # drop halo/star blocks: keep blocks at the clean sky level (both the
+        # input and the mosaic within sky + 3σ of the mosaic's sky)
+        if xi.size >= min_blocks:
+            sky = np.median(yi); sig = 1.4826 * np.median(np.abs(yi - sky))
+            if sig > 0:
+                skyb = (yi < sky + 3 * sig) & (xi < np.median(xi) + 3 * sig)
+                xi, yi = xi[skyb], yi[skyb]
+        if xi.size < min_blocks:
+            continue
+        # offset first; a gain only if the fit gives one in [GMIN, GMAX]
+        g, o = 1.0, None
+        f = _robust_fit(yi, xi, slope=True)
+        if f is not None:
+            beta, c, m0 = f['slope'], f['off'], f['m0']
+            gs = (1 + beta / 2) / (1 - beta / 2)
+            if HALO_MATCH_GMIN <= gs <= HALO_MATCH_GMAX:
+                g, o = gs, (c - beta * m0) / (1 - beta / 2)
+        if o is None:
+            f = _robust_fit(yi, xi, slope=False)
+            if f is None:
+                continue
+            o = f['off']
+        W = np.float32(it['w'])
+        cur = g0 * A - o0 * B
+        acc.sum_wd[zy, zx] = swd + np.where(
+            stay, W * (np.float32(g - 1) * cur + np.float32(o) * B), 0).astype(np.float32)
+        it['row'].update(halo_match_gain=round(float(g), 5),
+                         halo_match_offset=round(float(o), 6))
+        res.append((float(g), float(o), int(xi.size), int(stay.sum())))
+    acc.flush()
+    return res
+
+
+def halo_blend(acc, left_blocks, ring=4, smooth=5, iters=4000, radial=True,
+               min_blocks=64):
+    """--halo-blend: after --halo-exclude, make every patch that only
+    star-holding inputs cover (its halo cannot be replaced) join its
+    surroundings without a step. Per connected patch, on OVERLAP_BIN
+    blocks: the jump D = (patch side) − (outside) along its border, each
+    side a nan-median over `smooth` x `smooth` blocks of its own blocks
+    only; D inside = the harmonic (Laplace) surface with those border
+    values; mosaic −= D on the patch. Stars, spikes and nebula inside are
+    kept; only a smooth surface is taken off. Returns a summary."""
+    from scipy import ndimage
+    G, b = acc.grid, OVERLAP_BIN
+    if not left_blocks:
+        return dict(n_patches=0, mpix=0.0, jump_med=np.nan)
+    nby, nbx = -(-G.ny // b), -(-G.nx // b)
+    y0 = min(p[0] for p in left_blocks); x0 = min(p[1] for p in left_blocks)
+    y1 = max(p[0] + p[2].shape[0] for p in left_blocks)
+    x1 = max(p[1] + p[2].shape[1] for p in left_blocks)
+    L = np.zeros((y1 - y0, x1 - x0), bool)
+    for by, bx, m, *_ in left_blocks:
+        L[by - y0:by - y0 + m.shape[0], bx - x0:bx - x0 + m.shape[1]] |= m
+    lab, n = ndimage.label(L)
+    jumps, npx = [], 0
+    for k, sl in enumerate(ndimage.find_objects(lab), 1):
+        pad = ring + smooth
+        ya = max(0, sl[0].start + y0 - pad); yb = min(nby, sl[0].stop + y0 + pad)
+        xa = max(0, sl[1].start + x0 - pad); xb = min(nbx, sl[1].stop + x0 + pad)
+        P = np.zeros((yb - ya, xb - xa), bool)
+        ly0, lx0 = max(ya, y0), max(xa, x0)
+        ly1, lx1 = min(yb, y1), min(xb, x1)
+        P[ly0 - ya:ly1 - ya, lx0 - xa:lx1 - xa] = (
+            lab[ly0 - y0:ly1 - y0, lx0 - x0:lx1 - x0] == k)
+        if P.sum() < min_blocks:
+            continue        # star-core specks: leave them alone
+        star = None
+        if radial:
+            best = 0
+            for by, bx, m, cxs, cys, rzs in left_blocks:
+                oy0, ox0 = max(by, ya), max(bx, xa)
+                oy1, ox1 = min(by + m.shape[0], yb), min(bx + m.shape[1], xb)
+                if oy1 <= oy0 or ox1 <= ox0:
+                    continue
+                n_ = int((m[oy0 - by:oy1 - by, ox0 - bx:ox1 - bx]
+                          & P[oy0 - ya:oy1 - ya, ox0 - xa:ox1 - xa]).sum())
+                if n_ > best:
+                    best, star = n_, (cxs / b - xa, cys / b - ya, rzs / b)
+        ys, xs = slice(ya * b, min(yb * b, G.ny)), slice(xa * b, min(xb * b, G.nx))
+        sw = np.asarray(acc.sum_w[ys, xs]); swd = np.asarray(acc.sum_wd[ys, xs])
+        with np.errstate(invalid='ignore', divide='ignore'):
+            M = np.where(sw > 0, swd / sw, np.nan).astype(np.float32)
+        h, w = M.shape
+        Mp = np.full((P.shape[0] * b, P.shape[1] * b), np.nan, np.float32)
+        Mp[:h, :w] = M
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            Mb = np.nanmedian(Mp.reshape(P.shape[0], b, P.shape[1], b)
+                              .transpose(0, 2, 1, 3).reshape(*P.shape, b * b), axis=2)
+        out_ok = ~P & np.isfinite(Mb)
+        in_ok = P & np.isfinite(Mb)
+        R0 = None
+        if star is not None:
+            # leftover halo vs radius: patch median − outside median, same ring
+            # (outside = halo-free after --halo-exclude), 2-block rings
+            cxb, cyb, rzb = star
+            gy, gx = np.mgrid[:P.shape[0], :P.shape[1]]
+            rr = np.hypot(gx + 0.5 - cxb, gy + 0.5 - cyb)
+            ib = (rr // 2).astype(int)
+            nb = int(ib.max()) + 1
+            prof = np.full(nb, np.nan)
+            for k_ in np.unique(ib[in_ok]):
+                vi = Mb[in_ok & (ib == k_)]
+                vo = Mb[out_ok & (ib == k_) & (rr < rzb)]
+                if vi.size >= 3 and vo.size >= 6:
+                    prof[k_] = np.median(vi) - np.median(vo)
+            g_ = np.isfinite(prof)
+            if g_.sum() >= 3:
+                rc = (np.arange(nb) + 0.5) * 2
+                R0 = np.interp(rr, rc[g_], prof[g_]).astype(np.float32)
+                R0 = np.where(P, R0, 0.0)
+                Mb = Mb - R0          # the border step is measured after it
+        in_ok = P & np.isfinite(Mb)
+
+        def side(mask):
+            v = np.where(mask, Mb, np.nan)
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)
+                return ndimage.generic_filter(v, np.nanmedian, size=smooth,
+                                              mode='constant', cval=np.nan)
+        border = P & ndimage.binary_dilation(~P & out_ok, iterations=1)
+        if not border.any():
+            continue
+        Sin, Sout = side(in_ok), side(out_ok)
+        D = np.zeros(P.shape, np.float64)
+        bd = border & np.isfinite(Sin) & np.isfinite(Sout)
+        D[bd] = (Sin - Sout)[bd]
+        fixed = bd
+        free = P & ~fixed
+        if fixed.sum() < 3:
+            continue
+        D[free] = np.median(D[fixed])
+        # Jacobi on the patch, Dirichlet on the border, Neumann at the patch's other edges
+        for _ in range(iters):
+            Dp = np.pad(D, 1, mode='edge')
+            Pp = np.pad(P, 1)
+            nb_sum = np.zeros_like(D); nb_n = np.zeros_like(D)
+            for dy, dx in ((0, 1), (2, 1), (1, 0), (1, 2)):
+                ok_n = Pp[dy:dy + P.shape[0], dx:dx + P.shape[1]]
+                nb_sum += np.where(ok_n, Dp[dy:dy + P.shape[0], dx:dx + P.shape[1]], 0)
+                nb_n += ok_n
+            new = np.where(nb_n > 0, nb_sum / np.maximum(nb_n, 1), D)
+            D = np.where(free, new, D)
+        # to pixels: bilinear, only on the patch's own pixels
+        if R0 is not None:
+            D = D + R0
+        Dz = ndimage.zoom(np.where(P, D, 0.0), b, order=1)[:h, :w]
+        Pz = np.repeat(np.repeat(P, b, 0), b, 1)[:h, :w]
+        acc.sum_wd[ys, xs] = swd - np.where(Pz & (sw > 0), Dz * sw, 0).astype(np.float32)
+        jumps.append(float(np.median(D[fixed])))
+        npx += int(Pz.sum())
+    acc.flush()
+    return dict(n_patches=len(jumps), mpix=npx / 1e6,
+                jump_med=float(np.median(jumps)) if jumps else np.nan,
+                jumps=jumps)
+
+
+def _input_sat_stars(inp):
+    """(ra, dec, n_sat) of the input's saturated stars (`roman_stack
+    .SAT_STARS_MIN`), or None."""
+    st = getattr(inp, 'sat_stars', None)
+    if st is None or not len(st):
+        return None
+    ra, dec = inp.gwcs(st[:, 0], st[:, 1], with_bounding_box=False)
+    return np.column_stack([np.atleast_1d(ra), np.atleast_1d(dec), st[:, 2]])
+
+
+def _mask_star_blocks(items, grid, scale=SKY_MASK_PX_PER_ROOT,
+                      rmin=SKY_MASK_RMIN_PX):
+    """--sky-mask-stars: blank (NaN) the overlap blocks of EVERY input
+    within r = max(rmin, scale·√n_sat) SCA px of any saturated star found in
+    ANY input, so halos and inner spikes do not enter the pair offsets
+    (a halo is smooth: the 3σ block clip keeps it). The mosaic pixels are
+    not changed. Returns a summary dict."""
+    st = [it['stars'] for it in items if it.get('stars') is not None]
+    if not st:
+        return dict(n_stars=0, n_detections=0, frac_blocks=0.0)
+    st = np.concatenate(st)
+    x, y = grid.to_pixel(st[:, 0], st[:, 1])
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    gscale = abs(float(np.sqrt(abs(np.linalg.det(
+        grid.wcs.pixel_scale_matrix))))) * 3600.0
+    r = np.maximum(rmin, scale * np.sqrt(st[:, 2])) * _SCA_PIX_ARCSEC / gscale
+    b = OVERLAP_BIN
+    bx, by, br = x / b, y / b, r / b
+    # one star seen in many inputs: keep the largest radius per 2-block cell
+    key = np.round(bx / 2).astype(np.int64) * 1_000_003 + np.round(by / 2).astype(np.int64)
+    order = np.lexsort((-br, key))
+    first = np.r_[True, key[order][1:] != key[order][:-1]]
+    sel = order[first]
+    bx, by, br, nsat = bx[sel], by[sel], br[sel], st[sel, 2]
+    nbad = nall = 0
+    for it in items:
+        v = it['val']
+        h, w = v.shape
+        y0, x0 = it['by'], it['bx']
+        near = ((bx + br > x0) & (bx - br < x0 + w)
+                & (by + br > y0) & (by - br < y0 + h))
+        fin = np.isfinite(v)
+        nall += int(fin.sum())
+        if not near.any():
+            continue
+        m = np.zeros(v.shape, bool)
+        for cx, cy, rr in zip(bx[near], by[near], br[near]):
+            sy0 = max(0, int(np.floor(cy - rr - y0))); sy1 = min(h, int(np.ceil(cy + rr - y0)) + 1)
+            sx0 = max(0, int(np.floor(cx - rr - x0))); sx1 = min(w, int(np.ceil(cx + rr - x0)) + 1)
+            if sy1 <= sy0 or sx1 <= sx0:
+                continue
+            yy, xx = np.ogrid[y0 + sy0:y0 + sy1, x0 + sx0:x0 + sx1]
+            m[sy0:sy1, sx0:sx1] |= (xx + 0.5 - cx) ** 2 + (yy + 0.5 - cy) ** 2 < rr * rr
+        nbad += int((m & fin).sum())
+        it['val'] = np.where(m, np.nan, v).astype(np.float32)
+        it['row']['sky_mask_frac'] = round(float((m & fin).sum()) / max(1, fin.sum()), 4)
+    return dict(n_stars=int(len(sel)), n_detections=int(len(st)),
+                frac_blocks=nbad / max(1, nall),
+                r_max_arcsec=float(br.max() * b * gscale) if len(br) else 0.0,
+                nsat_max=int(nsat.max()) if len(nsat) else 0)
 
 
 def _robust_fit(a, b, slope: bool, iters: int = 5):
@@ -1672,9 +2247,276 @@ def _anchor_trend(items, g, o, kind):
                               resid_mad=s, trend_ptp=float(np.ptp(t)))
 
 
+def _surface_terms(deg):
+    """Exponents (a, b) of u^a v^b, 1 <= a + b <= deg (no constant: that is
+    each SCA's own offset)."""
+    return [(a, t - a) for t in range(1, deg + 1) for a in range(t, -1, -1)]
+
+
+def _surface_basis(terms, u, v):
+    return np.stack([u ** a * v ** b for a, b in terms], axis=-1)
+
+
+def _surface_key(it, per):
+    return (int(it['row']['in_sca']) if per == 'sca'
+            else (it['row']['visit_id'], it['row']['exposure']))
+
+
+def _local_uv(it, by, bx):
+    """u, v in [-1, 1] across the input's own window (≈ detector frame)."""
+    nby, nbx = it['val'].shape
+    return 2 * (bx + 0.5) / nbx - 1, 2 * (by + 0.5) / nby - 1
+
+
+def _solve_surface(items, pairs, g, deg, shape, *, max_per_pair=3000,
+                   seed=0, per='exposure'):
+    """Per-input offsets o_i plus one smooth surface S_e(x, y) per exposure
+    (a degree-`deg` polynomial in u, v in [-1, 1] over the grid, no
+    constant), from the block differences of every overlapping pair:
+        (g_i·a − g_j·b)(x, y) = (o_i + S_e(i)) − (o_j + S_e(j)).
+    The Helix (or any sky common to all exposures) cancels in the
+    differences, so only what differs between exposures is fitted. A pair of
+    SCAs from one exposure sees no surface (it cancels); the surface is
+    pinned where this exposure overlaps others and extrapolated beyond.
+    Gauge: mean o = 0 and mean surface coefficients = 0 (ridge). Pixels
+    are clipped at 4 MAD of the global residual, 4 rounds.
+    per='sca': one surface per detector instead, in each input's own
+    window coordinates (≈ detector frame), shared by all its exposures:
+        (g_i·a − g_j·b) = (o_i + T_s(i)(u_i, v_i)) − (o_j + T_s(j)(u_j, v_j)).
+    Needs dithers that put different SCAs on the same sky.
+    Returns (o, coef {key: (K,)}, terms, info)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import lsqr
+    rng = np.random.default_rng(seed)
+    n = len(items)
+    keys = [_surface_key(it, per) for it in items]
+    ekeys = sorted(set(keys), key=str)
+    eidx = np.array([ekeys.index(k) for k in keys])
+    E, terms = len(ekeys), _surface_terms(deg)
+    K = len(terms)
+    ny, nx = shape
+    I, J, D, U, V, U2, V2, PID = [], [], [], [], [], [], [], []
+    pid = -1
+    for (i, j, si, sj, ok) in pairs:
+        pid += 1
+        a = items[i]['val'][si] * np.float32(g[i])
+        b = items[j]['val'][sj] * np.float32(g[j])
+        yy, xx = np.nonzero(ok)
+        d = (a[ok] - b[ok]).astype(np.float64)
+        med = np.median(d)
+        mad = 1.4826 * np.median(np.abs(d - med))
+        keep = np.abs(d - med) < 6 * mad if mad > 0 else np.ones(d.size, bool)
+        idx = np.nonzero(keep)[0]
+        if len(idx) > max_per_pair:
+            idx = rng.choice(idx, max_per_pair, replace=False)
+        # block coordinates on the grid's OVERLAP_BIN lattice (i's frame)
+        by = items[i]['by'] + si[0].start + yy[idx]
+        bx = items[i]['bx'] + si[1].start + xx[idx]
+        I.append(np.full(len(idx), i)); J.append(np.full(len(idx), j))
+        D.append(d[idx]); PID.append(np.full(len(idx), pid))
+        if per == 'sca':
+            ui, vi = _local_uv(items[i], si[0].start + yy[idx],
+                               si[1].start + xx[idx])
+            uj, vj = _local_uv(items[j], sj[0].start + yy[idx],
+                               sj[1].start + xx[idx])
+            U.append(ui); V.append(vi); U2.append(uj); V2.append(vj)
+        else:
+            U.append(2 * (bx + 0.5) * OVERLAP_BIN / nx - 1)
+            V.append(2 * (by + 0.5) * OVERLAP_BIN / ny - 1)
+    I, J, D, PID = map(np.concatenate, (I, J, D, PID))
+    U, V = np.concatenate(U), np.concatenate(V)
+    Phi = _surface_basis(terms, U, V)                       # (m, K)
+    Phi2 = (_surface_basis(terms, np.concatenate(U2), np.concatenate(V2))
+            if per == 'sca' else Phi)
+    m = len(D)
+    use = np.ones(m, bool)
+    x = np.zeros(n + E * K)
+    lam = 1e-3
+    ei, ej = eidx[I], eidx[J]
+    rows = np.repeat(np.arange(m), 2 + 2 * K)
+    cols = np.concatenate([
+        np.stack([I, J] + [n + ei * K + k for k in range(K)]
+                 + [n + ej * K + k for k in range(K)], axis=1).ravel()])
+    vals = np.concatenate([
+        np.stack([np.ones(m), -np.ones(m)] + [Phi[:, k] for k in range(K)]
+                 + [-Phi2[:, k] for k in range(K)], axis=1).ravel()])
+    A_full = coo_matrix((vals, (rows, cols)), shape=(m, n + E * K)).tocsr()
+    # gauge rows: mean o = 0 and, per term, mean over exposures = 0
+    G = np.zeros((1 + K, n + E * K))
+    G[0, :n] = 1.0 / n
+    for k in range(K):
+        G[1 + k, n + np.arange(E) * K + k] = 1.0 / E
+    from scipy.sparse import vstack, csr_matrix
+    for _ in range(4):
+        sel = np.nonzero(use)[0]
+        # per='sca': the pattern common to all SCAs is (nearly) degenerate
+        # when the dither ≈ SCA pitch; a weak ridge lets the solver fill it
+        # with junk (1089: same gradient on every SCA), so pin it hard.
+        Gw = G * lam * len(sel) ** 0.5
+        if per == 'sca':
+            Gw[1:] *= 1e5
+        A = vstack([A_full[sel], csr_matrix(Gw)])
+        rhs = np.r_[D[sel], np.zeros(1 + K)]
+        x = lsqr(A, rhs, atol=1e-12, btol=1e-12, iter_lim=2000)[0]
+        r = A_full @ x - D
+        s = 1.4826 * float(np.median(np.abs(r[use] - np.median(r[use]))))
+        new = np.abs(r) < 4 * s
+        if (new == use).all():
+            break
+        use = new
+    o = x[:n]
+    # per pair: median of data − model over the blocks used (what the fit leaves)
+    rfin = D - A_full @ x
+    pres = np.full(len(pairs), np.nan)
+    for q in range(len(pairs)):
+        sel = (PID == q) & use
+        if sel.any():
+            pres[q] = float(np.median(rfin[sel]))
+    coef = {ekeys[e]: x[n + e * K:n + (e + 1) * K] for e in range(E)}
+    info = dict(n_blocks=int(m), n_used=int(use.sum()), mad=s, terms=terms,
+                pair_resid=pres,
+                dispersion_before=float(1.4826 * np.median(
+                    np.abs(D - np.median(D)))))
+    return o, coef, terms, info
+
+
+def _solve_edge_common(items, g, o, coef, terms, *, clip=4.0, rounds=5,
+                       ridge=1e-3, side=4, kink_w=1.0):
+    """Pattern C(u, v) common to every SCA (the gauge left by per='sca' when
+    the dither ≈ one SCA pitch), from the jumps it makes in the mosaic where
+    the set of covering inputs changes (an input's edge): there u (or v)
+    jumps from +1 to −1 while the true sky is continuous.
+    On the block lattice M = M0 − C·Φ̄, with M0 the weighted mean of the
+    corrected inputs g·val − o − T_s and Φ̄ the weighted mean of the basis at
+    each input's own (u, v). At each lattice edge b|b+1 (both axes) whose two
+    sides have different covering sets but each side agrees with its outer
+    neighbour, the jump minus the local slope,
+        J = (M[b+1] − M[b]) − ½((M[b+2] − M[b+1]) + (M[b] − M[b−1])),
+    is linear in C; a smooth sky gives J ≈ 0. (2026-12-19: each side is a
+    line fitted over `side` blocks; rows = the step and the kink, the change
+    of slope, which measures the even terms u², v², a bowl.) Terms with
+    neither are held at 0 by a weak ridge. Robust (clip x MAD).
+    Returns (C (K,), info)."""
+    K = len(terms)
+    y1 = max(it['by'] + it['val'].shape[0] for it in items)
+    x1 = max(it['bx'] + it['val'].shape[1] for it in items)
+    sw = np.zeros((y1, x1)); sc = np.zeros((y1, x1))
+    sp = np.zeros((K, y1, x1)); sig = np.zeros((y1, x1))
+    rng = np.random.default_rng(0)
+    for it, gi, oi in zip(items, g, o):
+        nby, nbx = it['val'].shape
+        bb, aa = np.mgrid[0:nby, 0:nbx]
+        u, v = _local_uv(it, bb, aa)
+        Phi = np.moveaxis(_surface_basis(terms, u, v), -1, 0)
+        T = np.tensordot(coef[_surface_key(it, 'sca')], Phi, 1)
+        val = it['val'] * gi - oi - T
+        ok = np.isfinite(val)
+        w = float(it.get('w', 1.0)) * ok
+        win = (slice(it['by'], it['by'] + nby), slice(it['bx'], it['bx'] + nbx))
+        sw[win] += w
+        sc[win] += np.where(ok, val, 0) * w
+        sp[(slice(None),) + win] += Phi * w
+        sig[win] += ok * rng.random()          # covering-set signature
+    with np.errstate(invalid='ignore', divide='ignore'):
+        M0 = sc / sw
+        Pb = sp / sw
+    rows_J, rows_P = [], []
+    # each side of an edge: a line over L blocks (same covering set); rows =
+    # step of the two lines at the edge (odd terms) and change of slope, the
+    # kink (even terms: a bowl has no step but its slope flips sign)
+    L = side
+    xs_ = np.arange(L) + 0.5                       # distance from the edge
+    X = np.stack([np.ones(L), xs_], 1)
+    Wl = np.linalg.pinv(X)                         # (2, L): intercept, slope
+    for ax in (0, 1):
+        def sh(a, k):
+            idx = [slice(None)] * a.ndim
+            n = a.shape[a.ndim - 2 + ax]
+            idx[a.ndim - 2 + ax] = slice(k, n - 2 * L + 1 + k)
+            return a[tuple(idx)]
+        m = [sh(M0, k) for k in range(2 * L)]
+        p = [sh(Pb, k) for k in range(2 * L)]
+        q = [sh(sig, k) for k in range(2 * L)]
+        good = np.abs(q[L - 1] - q[L]) > 1e-9
+        for k in range(2 * L):
+            good &= np.isfinite(m[k])
+        for k in range(L - 1):
+            good &= np.abs(q[k] - q[L - 1]) < 1e-9
+            good &= np.abs(q[L + 1 + k] - q[L]) < 1e-9
+        # left side indices L-1 ... 0 at distance 0.5 ... L-0.5; right L ... 2L-1
+        def fit(arrs):
+            lef = [arrs[L - 1 - k] for k in range(L)]
+            rig = [arrs[L + k] for k in range(L)]
+            il = sum(Wl[0, k] * lef[k] for k in range(L))
+            sl = sum(Wl[1, k] * lef[k] for k in range(L))
+            ir = sum(Wl[0, k] * rig[k] for k in range(L))
+            sr = sum(Wl[1, k] * rig[k] for k in range(L))
+            # step at the edge; kink = slope right + slope left (left slope is
+            # measured outward, so a straight line gives sr + sl = 0)
+            return ir - il, kink_w * (sr + sl)
+        Js, Jk = fit(m)
+        Ps, Pk = fit(p)
+        rows_J += [Js[good], Jk[good]]
+        rows_P += [Ps[:, good].T, Pk[:, good].T]
+    J = np.concatenate(rows_J); P = np.concatenate(rows_P)
+    # M = M0 − C·Φ̄  ⇒  J_M = J − P·C ≈ 0
+    info = dict(n_edges=int(len(J)))
+    if len(J) < 4 * K:
+        return np.zeros(K), dict(info, skipped=True)
+    use = np.ones(len(J), bool)
+    C = np.zeros(K)
+    scale = float(np.sqrt(np.mean(P ** 2, axis=0)).max()) or 1.0
+    for _ in range(rounds):
+        A = np.vstack([P[use], ridge * scale * np.sqrt(use.sum()) * np.eye(K)])
+        C = np.linalg.lstsq(A, np.r_[J[use], np.zeros(K)], rcond=None)[0]
+        r = J - P @ C
+        mad = 1.4826 * float(np.median(np.abs(r[use])))
+        new = np.abs(r) < clip * mad
+        if (new == use).all():
+            break
+        use = new
+    info.update(n_used=int(use.sum()), mad=mad,
+                jump_mad_before=1.4826 * float(np.median(np.abs(J[use]))),
+                constrained=[bool(x) for x in
+                             np.sqrt(np.mean(P[use] ** 2, 0)) > 1e-3 * scale])
+    return C, info
+
+
+def _surface_on_window(coef, terms, ys, xs, shape):
+    """S(y, x) for the pixel window (ys, xs) of the grid."""
+    ny, nx = shape
+    y = np.arange(ys.start, ys.stop, dtype=np.float32)
+    xg = np.arange(xs.start, xs.stop, dtype=np.float32)
+    v = (2 * (y + 0.5) / ny - 1)[:, None]
+    u = (2 * (xg + 0.5) / nx - 1)[None, :]
+    out = np.zeros((len(y), len(xg)), np.float32)
+    for c, (a, b) in zip(coef, terms):
+        out += np.float32(c) * (u ** a) * (v ** b)
+    return out
+
+
+def _surface_on_input(coef, terms, it):
+    """T(y, x) on the input's pixel window, in its own window coordinates
+    (the block lattice of `_local_uv`, continued to pixels)."""
+    nby, nbx = it['val'].shape
+    ys, xs = it['ys'], it['xs']
+    # pixel p of the window sits at block coordinate (p − offset)/OVERLAP_BIN
+    oy = ys.start - it['by'] * OVERLAP_BIN
+    ox = xs.start - it['bx'] * OVERLAP_BIN
+    py = (np.arange(ys.stop - ys.start) + oy + 0.5) / OVERLAP_BIN
+    px = (np.arange(xs.stop - xs.start) + ox + 0.5) / OVERLAP_BIN
+    v = (2 * py / nby - 1).astype(np.float32)[:, None]
+    u = (2 * px / nbx - 1).astype(np.float32)[None, :]
+    out = np.zeros((len(py), len(px)), np.float32)
+    for c, (a, b) in zip(coef, terms):
+        out += np.float32(c) * (u ** a) * (v ** b)
+    return out
+
+
 def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
                 out_dir=None, units='', anchor=None, gain_per='input',
-                gain_prior=None, keep_files=False):
+                gain_prior=None, keep_files=False, surface=0,
+                surface_per='exposure', edge_common=False, star_mask=None):
     """Measure, solve and apply the per-input corrections (see above).
     Updates each input's row (sky_offset, sky_gain, n_overlaps) and writes
     OVERLAPS_CSV to `out_dir`. Returns a summary dict.
@@ -1684,6 +2526,12 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
     items = store.items
     n = len(items)
     t0 = time.perf_counter()
+    if star_mask is not None:
+        mi = _mask_star_blocks(items, acc.grid, **star_mask)
+        _log(f"sky overlap: --sky-mask-stars: {mi['n_stars']} saturated star(s) "
+             f"({mi['n_detections']} detections), radius up to "
+             f"{mi.get('r_max_arcsec', 0):.0f}\" (n_sat up to {mi.get('nsat_max', 0)}); "
+             f"{100 * mi['frac_blocks']:.2f}% of measured blocks left out")
     pairs = _overlap_pairs(items)
     _log(f"sky overlap: {n} input(s), {len(pairs)} overlapping pair(s) "
          f"(≥ {_OVERLAP_MIN_BLOCKS} common {OVERLAP_BIN}x{OVERLAP_BIN} blocks)")
@@ -1725,6 +2573,18 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
     d = np.array([f['off'] if f else np.nan for f in fits_o])
     de = np.array([f['off_err'] if f else np.nan for f in fits_o])
     o, use, resid, eff = _solve_graph(n, ij, d, de)
+    surf = None
+    if surface and pairs:
+        o_s, coef, terms, sinfo = _solve_surface(
+            items, pairs, g, surface, acc.sum_wd.shape, per=surface_per)
+        _log(f"sky overlap: --sky-surface {surface}: {len(terms)} term(s) per "
+             f"{surface_per}, {sinfo['n_used']}/{sinfo['n_blocks']} blocks; block "
+             f"differences MAD {sinfo['dispersion_before']:.3g} → "
+             f"{sinfo['mad']:.3g} {units}")
+        o = o_s
+        surf = (coef, terms)
+        resid = np.where(np.isfinite(sinfo['pair_resid']),
+                         sinfo['pair_resid'], resid)   # what the surface fit leaves
     anchor_info = None
     if anchor and n:
         trend, anchor_info = _anchor_trend(items, g, o, anchor)
@@ -1734,6 +2594,16 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
                  f"trend of {anchor_info['trend_ptp']:.3g} {units} peak to "
                  f"peak ({anchor_info['n_used']}/{n} input sky levels, "
                  f"scatter {anchor_info['resid_mad']:.3g})")
+    if edge_common and surf is not None and surface_per == 'sca':
+        C, einfo = _solve_edge_common(items, g, o, surf[0], surf[1])
+        if not einfo.get('skipped'):
+            surf = ({k: c + C for k, c in surf[0].items()}, surf[1])
+        _log(f"sky overlap: --sky-edge-common: common SCA pattern "
+             f"{np.round(C, 5).tolist()} ({einfo.get('n_used', 0)}/"
+             f"{einfo['n_edges']} edge blocks; jump MAD "
+             f"{einfo.get('jump_mad_before', np.nan):.3g} → "
+             f"{einfo.get('mad', np.nan):.3g} {units}; constrained "
+             f"{einfo.get('constrained')})")
     before, after = d[use], resid[use]
     n_pairs = np.zeros(n, int)
     for (i, j), u in zip(ij, use):
@@ -1753,11 +2623,21 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
         it['g'], it['o'] = float(gi), float(oi)
         if it['path'] is None:
             continue
-        if oi != 0.0 or gi != 1.0:
+        S = None
+        if surf is not None:
+            key = _surface_key(it, surface_per)
+            if surface_per == 'sca':
+                S = _surface_on_input(surf[0][key], surf[1], it)
+            else:
+                S = _surface_on_window(surf[0][key], surf[1], it['ys'],
+                                       it['xs'], acc.sum_wd.shape)
+            it['row']['sky_surface'] = ';'.join(f'{c:.6g}' for c in surf[0][key])
+        if oi != 0.0 or gi != 1.0 or S is not None:
             ab = np.load(it['path'], mmap_mode='r')
             ys, xs = it['ys'], it['xs']
+            off = np.float32(oi) if S is None else np.float32(oi) + S
             acc.sum_wd[ys, xs] += np.float32(it['w']) * (
-                np.float32(gi - 1.0) * ab[0] - np.float32(oi) * ab[1])
+                np.float32(gi - 1.0) * ab[0] - off * ab[1])
             del ab
         if not keep_files:
             os.remove(it['path'])
@@ -2327,8 +3207,8 @@ def mosaic_title(label, exps, grid, units, b) -> str:
     first, last = exps[0], exps[-1]
     ra, dec = grid.wcs.wcs.crval
     return _title(
-        label, prog=first.program if first.program is not None
-        else first.visit_id[:5],
+        label, prog=','.join(sorted({str(e.program) if e.program is not None
+                                     else e.visit_id[:5] for e in exps})),
         filt=','.join(sorted({e.optical_element or '?' for e in exps})),
         n_exp=len(exps), n_point=_n_pointings(exps), ra=ra, dec=dec,
         start=str(first.exposure_start_time).split('.')[0],
@@ -2383,6 +3263,8 @@ def _scratch_for(grid, label, scratch_dir=None, need_px=None,
     plus `extra_bytes` (--sky overlap's saved inputs)."""
     need = ((grid.npix if need_px is None else need_px) * _BYTES_PER_PX
             + extra_bytes)
+    if scratch_dir:
+        os.makedirs(scratch_dir, exist_ok=True)
     scratch = tempfile.mkdtemp(prefix='roman_mosaic_', dir=scratch_dir)
     free = shutil.disk_usage(scratch).free
     if need > 0.9 * free:
@@ -2427,7 +3309,8 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
         'NCOMBINE': (len(exps), 'Exposures in the mosaic'),
         'NINPUTS': (len(used), 'Input SCAs used'),
         'FILTER': ','.join(sorted({e.optical_element or '?' for e in exps})),
-        'PROGRAM': str(exps[0].program),
+        'PROGRAM': ','.join(str(p) for p in sorted(
+            {e.program for e in exps}, key=lambda p: (p is None, p or 0))),
         'MOSLABEL': label,
         'MOSWGHT': (weight, 'Input weighting'),
         'MOSKERN': (next((r['kernel'] for r in used if r.get('kernel')),
@@ -2564,6 +3447,10 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
     extra = 0
     if sky_solve_only and not overlap:
         raise ValueError("--sky-solve-only needs --sky overlap or overlap-gain")
+    if (overlap_opts or {}).get('surface') and (
+            not overlap or sky_solve_only or outlier is not None):
+        raise ValueError("--sky-surface needs --sky overlap[-gain], one job, "
+                         "and no --sky-solve-only or --outlier-reject")
     if sky_offsets is not None and sky != 'keep':
         raise ValueError("--sky-offsets goes with --sky keep")
     if outlier is not None and (sky_solve_only or clean is not None):
@@ -2605,9 +3492,15 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         elif selfcal_from:
             pattern, tag = load_patterns(selfcal_from), selfcal_from
         acc = _Accumulators(grid, scratch)
+        oopts = dict(overlap_opts or {})
+        halo_x = oopts.pop('halo_exclude', None)
+        if halo_x is not None and (sky_solve_only or oopts.get('surface')):
+            raise ValueError("--halo-exclude needs one job, without "
+                             "--sky-surface")
         store = (_OverlapStore(scratch, save=not sky_solve_only,
-                               keep_var=outlier is not None)
-                 if overlap or outlier is not None else None)
+                               keep_var=outlier is not None or halo_x is not None)
+                 if overlap or outlier is not None or halo_x is not None
+                 else None)
         members, rows, units, skies = accumulate_group(
             exps, missions, grid, acc, predicted=predicted, scas=scas,
             weight=weight, register=register, max_shift_reg=max_shift_reg,
@@ -2619,8 +3512,29 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         if overlap:
             summ = sky_overlap(store, acc, gain=sky == 'overlap-gain',
                                out_dir=out_dir, units=units or '',
-                               keep_files=outlier is not None,
-                               **(overlap_opts or {}))
+                               keep_files=(outlier is not None
+                                           or halo_x is not None),
+                               **oopts)
+        if halo_x is not None:
+            if True:
+                hx = halo_exclude(store, acc, **{k: v for k, v in halo_x.items()
+                                                 if k not in ('_blend', '_match')})
+                _log(f"--halo-exclude: {hx['n_inputs']} input(s) with a star, "
+                     f"{hx['mpix_removed']:.1f} Mpx of their halo zones left out "
+                     f"where other inputs cover the sky "
+                     f"({hx['mpix_kept']:.1f} Mpx kept: no other cover; "
+                     f"halo profile taken off {hx['mpix_filled']:.1f} Mpx of them, "
+                     f"{hx['n_filled_stars']} star(s))")
+                if halo_x.get('_match'):
+                    hm = halo_match(store, acc, hx['info'])
+                    _log(f"--halo-match: {len(hm)} input(s) matched; (gain, offset, "
+                         f"blocks, px): " + '; '.join(
+                             f"{g:.3f}, {o:+.4f}, {n}, {p}" for g, o, n, p in hm))
+                if halo_x.get('_blend'):
+                    hb = halo_blend(acc, hx['left_blocks'])
+                    _log(f"--halo-blend: {hb['n_patches']} patch(es), "
+                         f"{hb['mpix']:.1f} Mpx; border jumps "
+                         f"{np.round(hb.get('jumps', []), 4).tolist()} {units}")
         nrej = None
         if outlier is not None:
             osumm, nrej = reject_outliers(store, acc, scratch=scratch,
@@ -3512,6 +4426,13 @@ Examples:
     p.add_argument('--dither-max-roll', type=float, default=1.0, metavar='DEG',
                    help="--group-by dither: largest PA_V3 difference (default "
                         "1°; negative = no limit).")
+    p.add_argument('--mix-programs', action='store_true',
+                   help="--group-by dither: let a dither group span programs "
+                        "(e.g. other programs' exposures of the 1084 field, "
+                        "with --program 1084,1035,... or --l2-dir "
+                        "--exposure-list). Labels then have no prog prefix; a "
+                        "mixed group goes under <root>/<program with most "
+                        "exposures>/mosaics/.")
     p.add_argument('--groups', default=None,
                    help="Make only these groups, by the number --list shows "
                         "('1', '2-3').")
@@ -3605,6 +4526,79 @@ Examples:
                         "per pair into a mosaic-wide ramp. Steps between "
                         "neighbours and anything finer still come from the "
                         "overlaps. Default off.")
+    p.add_argument('--sky-surface', type=int, default=0, metavar='DEG',
+                   help="--sky overlap[-gain]: besides one offset per SCA, fit "
+                        "one smooth surface (polynomial of degree DEG, 1 = "
+                        "plane, 2 = quadratic, over the whole grid) per "
+                        "exposure from the differences where exposures "
+                        "overlap, and subtract it before stacking: removes "
+                        "per-exposure large-scale background (scattered "
+                        "light, zodi) that one constant per SCA cannot; sky "
+                        "common to all exposures (a nebula) is untouched. "
+                        "Surface coefficients go to mosaic_inputs.csv "
+                        "(sky_surface). One job (no --split, no "
+                        "--sky-solve-only, no --outlier-reject). Default 0 = "
+                        "off.")
+    p.add_argument('--sky-mask-stars', type=int, default=None, metavar='NSAT',
+                   help="--sky overlap[-gain]: leave out of the overlap fit "
+                        "(not of the mosaic) a disk round every star with at "
+                        "least NSAT SATURATED (DQ 2) pixels in any input, in "
+                        "every input: halos and inner spikes then no longer "
+                        "set SCA offsets (tile steps round bright stars). "
+                        "Radius max(--sky-mask-rmin, --sky-mask-scale·√n_sat) "
+                        "SCA px. Default off; 50 is a good start.")
+    p.add_argument('--sky-mask-scale', type=float, default=SKY_MASK_PX_PER_ROOT,
+                   metavar='PX',
+                   help=f"--sky-mask-stars radius per √n_sat, SCA px (default "
+                        f"{SKY_MASK_PX_PER_ROOT:g}: 91k sat px -> 133\").")
+    p.add_argument('--sky-mask-rmin', type=float, default=SKY_MASK_RMIN_PX,
+                   metavar='PX',
+                   help=f"--sky-mask-stars smallest radius, SCA px (default "
+                        f"{SKY_MASK_RMIN_PX:g}).")
+    p.add_argument('--halo-exclude', action='store_true',
+                   help="With --sky-mask-stars: inside the halo zone of a "
+                        "saturated star (the --sky-mask-stars disk x "
+                        "--halo-exclude-factor), leave out the inputs that "
+                        "hold the star wherever other inputs cover that sky, "
+                        "so the halo does not end at SCA edges. The star "
+                        "itself and its spikes come from the other inputs. "
+                        "Default off.")
+    p.add_argument('--halo-match', action='store_true',
+                   help="--halo-exclude: an input that had to stay (no other "
+                        "cover) gets a gain and offset fitted against the "
+                        "clean mosaic where it overlaps clean cover (as "
+                        "--sky overlap-gain), applied on its no-other-cover "
+                        "pixels.")
+    p.add_argument('--halo-blend', action='store_true',
+                   help="--halo-exclude: where only star-holding inputs cover "
+                        "the sky, subtract the smooth (Laplace) surface that "
+                        "makes the patch meet its surroundings without a step; "
+                        "what is inside (stars, nebula) is kept.")
+    p.add_argument('--halo-fill', action='store_true',
+                   help="--halo-exclude, EXPERIMENTAL (1089 test 2026-12-22 "
+                        "over-subtracts next to the star): where only "
+                        "star-holding inputs cover the sky, take off the "
+                        "star's measured radial halo profile.")
+    p.add_argument('--no-halo-fill', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--halo-exclude-factor', type=float, default=1.0,
+                   metavar='F', help="--halo-exclude zone = F x the "
+                   "--sky-mask-stars radius (default 1).")
+    p.add_argument('--sky-edge-common', action='store_true',
+                   help="With --sky-surface-per sca: also fit the pattern "
+                        "common to all SCAs (unseen by overlaps when the "
+                        "dither is one SCA pitch) from the jumps it makes at "
+                        "input edges, where the true sky is continuous. "
+                        "Measures the odd terms (gradients across the "
+                        "detector); u², v² stay 0. Default off.")
+    p.add_argument('--sky-surface-per', choices=['exposure', 'sca'],
+                   default='exposure',
+                   help="--sky-surface: 'exposure' (default) = one surface "
+                        "per exposure over the grid; 'sca' = one surface per "
+                        "detector in its own frame, shared by all its "
+                        "exposures (a background pattern fixed to each SCA: "
+                        "flat/glow residuals that show as SCA-shaped blocks "
+                        "with gradients inside). 'sca' needs dithers that put "
+                        "different SCAs on the same sky.")
     p.add_argument('--sky-gain-per', choices=['input', 'sca'],
                    default='input',
                    help="--sky overlap-gain: one gain per input SCA "
@@ -3696,6 +4690,20 @@ Examples:
                         'flat F_nu, 32x32 cells per SCA): the zp table x L-flat '
                         'are right at --ice-ref-time, the ice changes since. '
                         'Off by default.')
+    p.add_argument('--ice-flats', default=None, metavar='CSV',
+                   help='--ice-correction v5*: CRDS flat table with ice_norm per '
+                        'flat file (scripts/ice_reproc1043/flat_medians.py; default '
+                        f'{FLAT_MEDIANS_DEFAULT}).')
+    p.add_argument('--no-ice-strip-norm', action='store_true',
+                   help='--ice-correction v5*: keep the CRDS flat ice_norm '
+                        '(default: multiply each input by it, i.e. strip it).')
+    p.add_argument('--edge-trim-sca', action='append', default=None,
+                   metavar='SCA:PX[:FILTER[:VISIT]]',
+                   help='Trim PX rows/cols on all 4 sides of one SCA (in one '
+                        'filter / visits whose 19-digit id starts with VISIT if '
+                        'given), on top of --edge-trim; repeatable. E.g. '
+                        '10:150:F106:0108413001001001 for the WFI10 F106 edge hot-pixel band '
+                        '(notes/f106_wfi10_edge_artifact_1084_2026-12-22.md).')
     p.add_argument('--ice-ref-time', default=None, metavar='UTC',
                    help='Epoch the zp table x L-flat describe (required with '
                         '--ice-correction; calib/lflat = program 1006, see '
@@ -3954,12 +4962,26 @@ Examples:
                                            args.no_zp_correction, flat=True)
     except (OSError, ValueError) as e:
         p.error(f'--zp-correction: {e} (--no-zp-correction runs without it)')
+    try:
+        EDGE_TRIM_SCA.clear()
+        EDGE_TRIM_SCA.extend(parse_edge_trim_sca(args.edge_trim_sca))
+    except ValueError as e:
+        p.error(str(e))
+    if EDGE_TRIM_SCA:
+        _log(f'per-SCA edge trim: {EDGE_TRIM_SCA}')
     if args.ice_correction:
         if zp_sca is None:
             p.error('--ice-correction needs the zp correction (drop --no-zp-correction)')
         if not args.ice_ref_time:
             p.error('--ice-correction needs --ice-ref-time (epoch of the zp table x L-flat)')
-        ice = IceCorrection(args.ice_correction, args.ice_ref_time)
+        if str(args.ice_correction).lower().startswith('v5'):
+            try:
+                ice = IceV5Gray(args.ice_correction, args.ice_ref_time, args.ice_flats,
+                                strip_norm=not args.no_ice_strip_norm)
+            except (OSError, ValueError, ImportError) as e:
+                p.error(f'--ice-correction {args.ice_correction}: {e}')
+        else:
+            ice = IceCorrection(args.ice_correction, args.ice_ref_time)
         _log(f'ice correction: {ice.describe()}')
         zp_sca.ice = zp_level.ice = ice
     zp = zp_sca
@@ -4072,9 +5094,14 @@ Examples:
         if args.out_dir:
             out_dir = os.path.join(args.out_dir, name)
         else:
-            first = members[0]
-            program = (f'{first.program:05d}' if first.program is not None
-                       else first.visit_id[:5])
+            import collections
+            progs = collections.Counter(
+                f'{m.program:05d}' if m.program is not None else m.visit_id[:5]
+                for m in members)
+            program = progs.most_common(1)[0][0]     # first one on a tie
+            if len(progs) > 1:
+                _log(f"{label}: {len(progs)} programs "
+                     f"({', '.join(f'{p} ×{n}' for p, n in sorted(progs.items()))})")
             out_dir = os.path.join(_phot_output_root(quiet=True), program,
                                    'mosaics', name)
         filt = str(members[0].optical_element).upper()
@@ -4102,6 +5129,14 @@ Examples:
         if args.dumo:
             import roman_stack
             roman_stack.DEFAULT_DUMO = dict(jumps='clip')
+        if args.halo_exclude and not args.sky_mask_stars:
+            raise SystemExit("--halo-exclude needs --sky-mask-stars NSAT")
+        if args.sky_mask_stars:
+            if not args.sky.startswith('overlap') and not args.halo_exclude:
+                raise SystemExit("--sky-mask-stars needs --sky overlap[-gain] "
+                                 "(or --halo-exclude)")
+            import roman_stack
+            roman_stack.SAT_STARS_MIN = int(args.sky_mask_stars)
         if args.split_stage and args.outlier_reject:
             raise SystemExit("--outlier-reject needs one job (no --split-stage)")
         if args.split_stage:
@@ -4141,7 +5176,20 @@ Examples:
                          if args.outlier_reject else None),
                 hips=hips, flat=flat, clean=clean, zp=zp, overlap_opts=dict(
                     anchor=args.sky_anchor, gain_per=args.sky_gain_per,
-                    gain_prior=args.sky_gain_prior)))
+                    gain_prior=args.sky_gain_prior,
+                    surface=args.sky_surface,
+                    surface_per=args.sky_surface_per,
+                    edge_common=args.sky_edge_common,
+                    star_mask=(dict(scale=args.sky_mask_scale,
+                                    rmin=args.sky_mask_rmin)
+                               if args.sky_mask_stars else None),
+                    halo_exclude=(dict(scale=args.sky_mask_scale,
+                                       rmin=args.sky_mask_rmin,
+                                       factor=args.halo_exclude_factor,
+                                       fill=args.halo_fill,
+                                       _blend=args.halo_blend,
+                                       _match=args.halo_match)
+                                  if args.halo_exclude else None))))
         except (ValueError, RuntimeError) as e:
             _log(f"{name}: {e}")
             failed.append(name)

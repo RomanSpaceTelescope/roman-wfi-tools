@@ -724,7 +724,7 @@ def assemble_tiles(tiles, images):
 
 L3_PER_POINTING = 2      # visits kept per pointing (0: all)
 L3_AVERAGE = False       # average tiles where they overlap (False: later on top)
-L3_MATCH = False         # level each tile to its neighbors before pasting
+L3_MATCH = True          # level each tile to its neighbors before pasting
 MATCH_MAX = 40.0         # largest brightness change applied to one tile (of 255)
 MATCH_MIN_PIX = 400      # overlap pixels needed for a pair to count
 
@@ -1053,7 +1053,7 @@ def do_dss(g, gs, out, cache):
         _log(f'DSS picture for {g["id"]} failed: {gs["dss_error"]}')
 
 
-def do_l3(g, gs, missions, out, cache, size, now, max_filters=1, max_tiles=400):
+def do_l3(g, gs, missions, out, cache, size, now, max_filters=1, max_tiles=1000):
     """Look for the group's L3 tiles and paste their previews, per filter.
     Returns True when a picture was (re)made."""
     gs['l3_checked'] = _iso(now)
@@ -1479,9 +1479,9 @@ def main(argv=None):
     ap.add_argument('--l3-filters', type=int, default=1,
                     help='L3 pictures for at most this many filters per group, those with '
                          'the most tiles (default 1; the page lists the others)')
-    ap.add_argument('--l3-max-tiles', type=int, default=400,
+    ap.add_argument('--l3-max-tiles', type=int, default=1000,
                     help='At most this many tile previews per picture: every skycell once '
-                         '(latest visit), then earlier visits filling it in (default 400)')
+                         '(latest visit), then earlier visits filling it in (default 1000)')
     ap.add_argument('--l3-days', type=float, default=None,
                     help='Keep looking for L3 tiles until this many days after a group '
                          '(default: --days)')

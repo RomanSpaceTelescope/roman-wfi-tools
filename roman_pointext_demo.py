@@ -2567,6 +2567,8 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
                 print(f"[D1] {_c}: COLUMN ABSENT")
                 continue
             _v = np.asarray(stars[_c], float)
+            if _v.size == 0:          # no seeds (e.g. a sparse mosaic edge tile): nothing to summarise
+                continue
             print(f"[D1] {_c}: min={_v.min():.0f} p50={np.percentile(_v,50):.0f} "
                   f"p90={np.percentile(_v,90):.0f} p99={np.percentile(_v,99):.0f} "
                   f"max={_v.max():.0f}")

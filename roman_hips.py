@@ -189,6 +189,8 @@ def _candidate_tiles(mp, order, width):
     finite pixels of the coarsest binned FITS roman-mosaic wrote (or a
     lattice over the whole grid), plus their neighbours (the lattice is
     coarser than the tile edges)."""
+    if hasattr(mp, 'candidate_tiles'):          # skycell coadds
+        return mp.candidate_tiles(order, width)
     hp = _healpix(order)
     nx, ny = mp.grid.nx, mp.grid.ny
     tile_px = width * hips_pixel_arcsec(order, width) / mp.pixel_scale
@@ -246,6 +248,8 @@ def _bilinear(img, x, y, min_weight=0.5):
 
 def _sample_tile(mp, order, npix, width):
     """Float32 (width, width) tile of the mosaic `mp`, or None if empty."""
+    if hasattr(mp, 'sample_tile'):              # skycell coadds
+        return mp.sample_tile(order, npix, width)
     ra, dec = tile_lonlat(order, npix, width)
     with np.errstate(invalid='ignore'):
         x, y = mp.grid.wcs.wcs_world2pix(ra, dec, 0)
@@ -524,6 +528,283 @@ def _ordered_formats(formats):
     return sorted(formats, key=lambda f: f == 'fits')
 
 
+
+# ---------------------------------------------------------------------------
+# MAST / romancal skycell coadds (*_coadd.asdf) as a mosaic
+# ---------------------------------------------------------------------------
+
+def is_skycell_dir(path) -> bool:
+    """A folder (searched recursively) of romancal `*_coadd.asdf` skycells
+    and not a roman-mosaic folder."""
+    import glob
+    p = os.path.abspath(os.path.expanduser(str(path)))
+    if os.path.isfile(p):
+        return p.endswith('_coadd.asdf')
+    if os.path.isdir(os.path.join(p, 'tiles')):
+        return False
+    return bool(glob.glob(os.path.join(p, '**', '*_coadd.asdf'), recursive=True))
+
+
+class SkycellProducts:
+    """Skycell coadds (L3 `*_coadd.asdf`, 5000 x 5000 px at 0.055"/px, one
+    TAN projection cell per tile group, so several cells can differ) read as
+    one mosaic for `export_mosaic`: the same interface as `MosaicProducts`
+    where HiPS needs it. Only the headers are read at start; a skycell's
+    `data` is loaded when a tile needs it (small LRU cache). Where skycells
+    overlap, a tile pixel comes from the skycell whose centre is nearest."""
+
+    root_is_input = True
+    has_pixels = True
+    binned = {}
+    sky = 'keep'
+    sky0 = 0.0
+    CACHE = 24
+
+    def __init__(self, path, workers=8):
+        import glob
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        p = os.path.abspath(os.path.expanduser(str(path)))
+        files = ([p] if os.path.isfile(p) else sorted(
+            glob.glob(os.path.join(p, '**', '*_coadd.asdf'), recursive=True)))
+        if not files:
+            raise FileNotFoundError(f"{p}: no *_coadd.asdf skycells")
+        self.root = p if os.path.isdir(p) else os.path.dirname(p)
+        with ThreadPoolExecutor(max(1, workers)) as pool:
+            cells = list(pool.map(self._read_header, files))
+        self.cells = [c for c in cells if c]
+        if not self.cells:
+            raise ValueError(f"{p}: no skycell with a readable TAN WCS")
+        c0 = self.cells[0]
+        self.filter = c0['filter']
+        self.units = c0['units']
+        base = os.path.basename(self.root.rstrip(os.sep))
+        self.label = (base if self.filter.lower() in base.lower()
+                      else f'{base}_{self.filter.lower()}')
+        self.header = {'PROGRAM': c0['program']}
+        self.pixel_scale = float(np.median([c['scale'] for c in self.cells]))
+        self.members = sorted({m for c in self.cells for m in c['members']})
+        self._xyz = np.array([c['xyz'] for c in self.cells])
+        self._rad = np.array([c['radius'] for c in self.cells])
+        self._cache, self._locks = {}, {}
+        self._lock = threading.Lock()
+        _log(f"{self.label}: {len(self.cells)} skycell(s), "
+             f"{len({c['cell'] for c in self.cells})} projection cell(s), "
+             f"{self.filter}, {self.units}, {self.pixel_scale:.4f}\"/px")
+
+    @staticmethod
+    def _read_header(f):
+        import roman_datamodels as rdm
+        from roman_fits import _grid_wcs
+        try:
+            dm = rdm.open(f)
+        except Exception as e:
+            _log(f"{f}: {type(e).__name__}: {e}; skipped")
+            return None
+        try:
+            g = _raw_coadd_grid(f)
+            if g is None:
+                _log(f"{f}: WCS is not a skycell TAN grid; skipped")
+                return None
+            ny, nx = dm.data.shape
+            m = dm.meta
+            w = _grid_wcs(g['params'], 1, *g['origin'])
+            corners = w.wcs_pix2world([0, nx - 1, nx - 1, 0],
+                                      [0, 0, ny - 1, ny - 1], 0)
+            cra, cdec = w.wcs_pix2world([(nx - 1) / 2.0], [(ny - 1) / 2.0], 0)
+            v = _radec_xyz(cra[0], cdec[0])
+            radius = max(np.degrees(np.arccos(np.clip(
+                v @ _radec_xyz(a, b), -1, 1)))
+                for a, b in zip(*corners))
+            def get(path, default=''):
+                o = m
+                try:
+                    for a in path.split('.'):
+                        o = o[a]
+                    return o
+                except Exception:
+                    return default
+            try:
+                members = [str(x) for x in get('resample.members', [])]
+            except Exception:
+                members = []
+            return {'file': f, 'cell': g['cell'], 'wcs': w, 'nx': nx, 'ny': ny,
+                    'xyz': v, 'radius': float(radius) + 0.01,
+                    'scale': abs(np.linalg.det(w.pixel_scale_matrix)) ** 0.5 * 3600,
+                    'filter': str(get('instrument.optical_element', '?')),
+                    'program': (re.match(r'r(\d{5})_', os.path.basename(f)) or
+                                [0, ''])[1],
+                    'units': str(getattr(dm.data, 'unit', '') or 'MJy/sr'),
+                    'members': members,
+                    't0': str(get('coadd_info.time_first', '')),
+                    't1': str(get('coadd_info.time_last', ''))}
+        finally:
+            dm.close()
+
+    # -- what export_mosaic asks of a mosaic --------------------------------
+
+    @property
+    def grid(self):
+        from types import SimpleNamespace
+        n = sum(c['nx'] * c['ny'] for c in self.cells)
+        return SimpleNamespace(npix=n, nx=len(self.cells), ny=n // len(self.cells))
+
+    def whole(self):
+        return None
+
+    def times(self):
+        t0 = sorted(c['t0'] for c in self.cells if c['t0'])
+        t1 = sorted(c['t1'] for c in self.cells if c['t1'])
+        return (t0[0] if t0 else None, t1[-1] if t1 else None)
+
+    def n_exposures(self) -> int:
+        return len(self.members)
+
+    def title(self, b, box=None) -> str:
+        return (f"{self.label} {self.filter}: {len(self.cells)} skycell "
+                f"coadds, {len(self.members)} L2 inputs, "
+                f"{self.pixel_scale:.4f}\"/px")
+
+    def center_fov(self):
+        v = self._xyz.mean(axis=0)
+        v /= np.linalg.norm(v)
+        ra = float(np.degrees(np.arctan2(v[1], v[0])) % 360.0)
+        dec = float(np.degrees(np.arcsin(v[2])))
+        sep = np.degrees(np.arccos(np.clip(self._xyz @ v, -1, 1)))
+        return ra, dec, float(2 * (sep + self._rad).max() * 1.05)
+
+    def _data(self, i):
+        """float32 science array of skycell `i` (cached, one load at a time)."""
+        import threading
+        import roman_datamodels as rdm
+        with self._lock:
+            lk = self._locks.setdefault(i, threading.Lock())
+            if i in self._cache:
+                self._cache[i] = self._cache.pop(i)     # most recent last
+                return self._cache[i]
+        with lk:
+            with self._lock:
+                if i in self._cache:
+                    return self._cache[i]
+            dm = rdm.open(self.cells[i]['file'])
+            try:
+                d = np.array(dm.data, dtype=np.float32)
+            finally:
+                dm.close()
+            with self._lock:
+                self._cache[i] = d
+                while len(self._cache) > self.CACHE:
+                    self._cache.pop(next(iter(self._cache)))
+            return d
+
+    def sample(self, box, step):
+        """Finite pixels (every `step`-th) of up to 24 evenly spread skycells."""
+        pick = np.unique(np.linspace(0, len(self.cells) - 1,
+                                     min(24, len(self.cells))).astype(int))
+        out = []
+        for i in pick:
+            d = self._data(int(i))[::step, ::step]
+            out.append(d[np.isfinite(d)])
+        return np.concatenate(out) if out else np.zeros(0, np.float32)
+
+    def candidate_tiles(self, order, width):
+        hp = _healpix(order)
+        tile_px = width * hips_pixel_arcsec(order, width) / self.pixel_scale
+        s = max(1.0, tile_px / 4.0)
+        idx = []
+        for c in self.cells:
+            gx = np.r_[np.arange(0, c['nx'], s), c['nx'] - 1]
+            gy = np.r_[np.arange(0, c['ny'], s), c['ny'] - 1]
+            y, x = (a.ravel() for a in np.meshgrid(gy, gx, indexing='ij'))
+            ra, dec = c['wcs'].wcs_pix2world(x, y, 0)
+            from astropy import units as u
+            idx.append(np.unique(hp.lonlat_to_healpix(ra * u.deg, dec * u.deg)))
+        idx = np.unique(np.concatenate(idx))
+        nb = hp.neighbours(idx).ravel()
+        idx = np.unique(np.r_[idx, nb[nb >= 0]])
+        _log(f"{self.label}: {idx.size} candidate order-{order} tiles from "
+             f"{len(self.cells)} skycells")
+        return idx
+
+    def sample_tile(self, order, npix, width):
+        ra, dec = tile_lonlat(order, npix, width)
+        v = _radec_xyz(np.mean(ra), np.mean(dec))
+        half = np.degrees(np.arccos(np.clip(
+            v @ _radec_xyz(ra.ravel(), dec.ravel()), -1, 1))).max()
+        sep = np.degrees(np.arccos(np.clip(self._xyz @ v, -1, 1)))
+        near = np.nonzero(sep < self._rad + half)[0]
+        out = None
+        for i in near[np.argsort(sep[near])]:
+            c = self.cells[i]
+            with np.errstate(invalid='ignore'):
+                x, y = c['wcs'].wcs_world2pix(ra, dec, 0)
+            good = (np.isfinite(x) & np.isfinite(y) & (x > -1) & (y > -1)
+                    & (x < c['nx']) & (y < c['ny']))
+            if not good.any():
+                continue
+            d = self._data(int(i))
+            t = _bilinear(d, np.where(good, x, -10.0), np.where(good, y, -10.0))
+            if out is None:
+                out = t
+            else:
+                np.copyto(out, t, where=~np.isfinite(out))
+            if np.isfinite(out).all():
+                break
+        return out if out is not None and np.isfinite(out).any() else None
+
+
+def _raw_coadd_grid(f):
+    """TAN grid of a coadd as roman_fits._coadd_grid, read from the raw ASDF
+    tree: the gwcs converters of some environments fail on newer romancal
+    files (frame 'name' missing), which this does not need."""
+    import asdf
+
+    def find(o):
+        if hasattr(o, 'items'):
+            if 'crpix' in o and 'crval' in o:
+                return o
+            for v in o.values():
+                x = find(v)
+                if x is not None:
+                    return x
+        elif isinstance(o, list):
+            for v in o:
+                x = find(v)
+                if x is not None:
+                    return x
+
+    try:
+        with asdf.open(f, lazy_tree=True, _force_raw_types=True) as a:
+            t = find(a['roman']['meta']['wcs'])
+            if t is None:
+                return None
+            def arr(k):
+                v = t[k]
+                return np.asarray(v['data'] if hasattr(v, 'items') else v,
+                                  float)
+            crpix, crval = arr('crpix').ravel(), arr('crval').ravel()
+            cdelt, pc = arr('cdelt').ravel(), arr('pc')
+            lp = t.get('lon_pole')
+            lonpole = 180.0 if lp is None else float(lp)
+    except Exception as e:
+        _log(f"{f}: WCS not readable: {type(e).__name__}: {e}")
+        return None
+    o = -crpix - 0.5
+    if np.any(np.abs(o - np.round(o)) > 1e-6):
+        return None
+    cell = (tuple(round(float(v), 9) for v in crval),
+            tuple(round(float(v), 14) for v in cdelt),
+            tuple(round(float(v), 9) for v in pc.ravel()), round(lonpole, 6))
+    return {'cell': cell, 'params': (tuple(crval), tuple(cdelt),
+                                     tuple(pc.ravel()), lonpole),
+            'origin': (int(round(o[0])), int(round(o[1])))}
+
+
+def _radec_xyz(ra, dec):
+    ra, dec = np.radians(ra), np.radians(dec)
+    return np.array([np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra),
+                     np.sin(dec)])
+
 # ---------------------------------------------------------------------------
 # One mosaic, end to end
 # ---------------------------------------------------------------------------
@@ -542,7 +823,11 @@ def export_mosaic(path, *, out_dir=None, name=None, order=None,
     from roman_mosaic import (MosaicProducts, _display, _display_tag,
                               _stretch, unit_label)
     t0 = time.perf_counter()
-    mp = (MosaicProducts(path) if isinstance(path, (str, os.PathLike)) else path)
+    if isinstance(path, (str, os.PathLike)):
+        mp = (SkycellProducts(path) if is_skycell_dir(path)
+              else MosaicProducts(path))
+    else:
+        mp = path
     if not mp.has_pixels:
         raise ValueError(f"{mp.root}: no full-resolution tiles (made with "
                          f"--tile-size 0?); a HiPS needs them")
@@ -553,7 +838,12 @@ def export_mosaic(path, *, out_dir=None, name=None, order=None,
     if name is None:
         tag = _display_tag(display) if any(f != 'fits' for f in formats) else ''
         name = mp.label + (f'_{tag}' if tag else '')
-    root = out_dir or default_out(mp.root, name)
+    if out_dir is None and not hasattr(mp, 'root_is_input'):
+        out_dir = default_out(mp.root, name)
+    elif out_dir is None:
+        raise ValueError(f"{mp.root}: skycell coadds are not ours to write "
+                         f"into; give --out-dir")
+    root = out_dir
     if os.path.exists(os.path.join(root, 'properties')):
         if not overwrite:
             raise FileExistsError(f"{root} exists")
@@ -635,9 +925,13 @@ def export_mosaic(path, *, out_dir=None, name=None, order=None,
         shutil.rmtree(writer.float_root, ignore_errors=True)
 
     nmoc = write_moc(os.path.join(root, 'Moc.fits'), order, deepest)
-    x0, x1, y0, y1 = mp.whole()
-    ra, dec = mp.grid.wcs.wcs_pix2world([(x0 + x1 - 1) / 2.0], [(y0 + y1 - 1) / 2.0], 0)
-    fov = max(mp.grid.nx, mp.grid.ny) * mp.pixel_scale / 3600.0 * 1.1
+    if hasattr(mp, 'center_fov'):
+        ra, dec, fov = mp.center_fov()
+        ra, dec = [ra], [dec]
+    else:
+        x0, x1, y0, y1 = mp.whole()
+        ra, dec = mp.grid.wcs.wcs_pix2world([(x0 + x1 - 1) / 2.0], [(y0 + y1 - 1) / 2.0], 0)
+        fov = max(mp.grid.nx, mp.grid.ny) * mp.pixel_scale / 3600.0 * 1.1
     start, end = mp.times()
     props = _base_properties(
         title=f'{mp.label} {mp.filter}', order=order, width=width,

@@ -2811,7 +2811,7 @@ _GROUP_BY_FIELDS = {
 
 
 def _group_exposures(exps, group_by, *, dither_radius=600.0,
-                     dither_max_roll=1.0):
+                     dither_max_roll=1.0, mix_programs=False):
     """Partition exposures by a tuple of fields. Returns [(label, [exps]), ...]
     preserving the input order of first appearance per group.
 
@@ -2819,7 +2819,8 @@ def _group_exposures(exps, group_by, *, dither_radius=600.0,
     program and filter to the key, then splits each partition into pointings
     within `dither_radius` arcsec (and `dither_max_roll` deg of PA_V3) of the
     group's first exposure (`roman_stack.group_dithers`). Labels gain a
-    ``_ditherNN`` suffix.
+    ``_ditherNN`` suffix. `mix_programs`: ``dither`` does not add program,
+    so one pointing observed by several programs is one group.
     """
     if not group_by:
         return [('all', list(exps))]
@@ -2827,7 +2828,7 @@ def _group_exposures(exps, group_by, *, dither_radius=600.0,
     dither = 'dither' in group_by
     if dither:
         group_by = [k for k in group_by if k != 'dither']
-        if 'program' not in group_by:
+        if 'program' not in group_by and not mix_programs:
             group_by.insert(0, 'program')
         if not {'filter', 'optical_element'} & set(group_by):
             group_by.append('filter')
@@ -2870,7 +2871,8 @@ def _dither_kwargs(args) -> dict:
     """--dither-radius / --dither-max-roll → _group_exposures kwargs."""
     roll = getattr(args, 'dither_max_roll', 1.0)
     return dict(dither_radius=getattr(args, 'dither_radius', 600.0),
-                dither_max_roll=None if roll is None or roll < 0 else roll)
+                dither_max_roll=None if roll is None or roll < 0 else roll,
+                mix_programs=bool(getattr(args, 'mix_programs', False)))
 
 
 def _select_groups(groups, spec):
@@ -2892,6 +2894,14 @@ def _select_groups(groups, spec):
     return [g for g in numbered if g[0] in keep]
 
 
+def _majority_program(members):
+    """The program with most exposures in a group (first one on a tie)."""
+    import collections
+    c = collections.Counter(int(m.program) for m in members
+                            if m.program is not None)
+    return c.most_common(1)[0][0] if c else None
+
+
 def write_groups_json(path, tool, numbered, *, group_by, scas=None,
                       names=None, extra=None):
     """--groups-json: the groups --list shows, as JSON (roman-group-batch
@@ -2904,8 +2914,9 @@ def write_groups_json(path, tool, numbered, *, group_by, scas=None,
         first = members[0]
         out.append(dict(
             number=k, label=label, out_name=names.get(k),
-            program=(int(first.program) if first.program is not None
-                     else None),
+            program=_majority_program(members),
+            programs=sorted({int(m.program) for m in members
+                             if m.program is not None}),
             filters=sorted({m.optical_element or '?' for m in members}),
             n_exposures=len(members),
             n_sca_files=sum(len([s for s in m.scas
