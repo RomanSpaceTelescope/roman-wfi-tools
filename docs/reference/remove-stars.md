@@ -59,19 +59,26 @@ and the CSVs, with the same names. The differences:
 3. **Filling.** A masked pixel gets the average of the good pixels around it,
    from as near as there are enough of them, plus noise.
 
-Galaxies are kept: they are broader than a star.
+Only objects much broader than a star are kept. Blended stars look like small
+galaxies, so when in doubt an object is removed.
 
 ## Things to know
 
 - **A lot of a crowded field is filled.** See the example below: a quarter of
   the pixels in F062, almost two thirds in F184. Nebula detail smaller than a
   star's disk is lost there.
+- **Small bright nebula features go too**: compact knots, thin bright ridges
+  and filaments look like stars or spikes. In a very crowded field only the
+  broad glow is left, and its brightest part can come out about 15 % too faint
+  (part of that is star light that belongs out).
 - **Close to a very bright star the nebula is flattened.** Slow changes of
   brightness cannot be told from the star's own uneven halo.
 - **What stays:** stars cut by the edge of the mosaic, faint ends of some
   spikes, and stars below the limit.
-- **A galaxy brighter than about 1000 times the noise** may be taken for a
-  saturated star.
+- **Many galaxies go too.** In a two-exposure F087 mosaic of program 1062, 99 %
+  or more of the stars were removed, but also 70-80 % of the clear galaxies
+  lost more than half their light: small ones vanish, large ones can lose
+  their centre. Do not use the result to judge the colours of galaxies.
 - **The size of a blank disk differs between filters**, so its rim is coloured
   in a composite (the rings in the figure). With `requireAll` on in the colour
   file, a pixel missing in any filter is left blank instead.
@@ -97,3 +104,14 @@ taken from the starless mosaics; the same file is used on both sides.
 Filled pixels have the same scatter as observed ones to 8 %, and the same
 level to 0.03 of the noise. A run takes up to 2.6 GB of memory; the whole
 mosaic is kept in scratch files in TMPDIR (5 bytes per pixel).
+
+## Two other fields
+
+Checked after the method was fixed, with the default options:
+
+| Field | Stars | Peaks above 10 sigma, before → after | Filled or blank | Time |
+| --- | --- | --- | --- | --- |
+| 1062 F087, 2 exposures: few stars, many galaxies | 243 bright | 170 → 15 in 1200 x 1200 px (what is left: mostly galaxies) | not measured | 0.3 min for 32 Mpx |
+| 1059 F146, 6 exposures: bright nebula, extremely crowded | 20,622 bright, 160,974 faint | 2944 → 0 in 1200 x 1200 px | 87 % | 3.9 min for 63 Mpx |
+
+The time goes with the number of bright stars: about 10 ms each.

@@ -22,7 +22,7 @@ How it works, on one mosaic (one filter), all in pixels of the mosaic:
      core    the disk where the halo is too uneven to subtract: masked.
 3. Faint stars: peaks above NSIGMA in a difference of Gaussians. Each gets a
    disk out to where T(r) says its light drops under a fraction of the noise.
-   Peaks broader than a star (galaxies, knots of nebula) are kept. Done twice,
+   Peaks much broader than a star (large galaxies, knots) are kept. Done twice,
    before and after the bright stars, whose glow hides fainter ones.
 4. Filling: every masked pixel takes the average of the good pixels around
    it, from the finest scale that has enough of them (push-pull pyramid),
