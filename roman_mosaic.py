@@ -139,6 +139,7 @@ from roman_stack import (
     pointing_offset,
 )
 import roman_cmdlog
+import roman_halo_level
 
 DEFAULT_PIXEL_SCALE = 0.11       # arcsec / px, the WFI's own
 _BYTES_PER_PX = 18               # 3 float32 sums + int16 NEXP + float32 ref
@@ -3462,7 +3463,9 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                    boxes.values() if b >= 0 and d >= 0 and a <= grid.nx - 1
                    and c <= grid.ny - 1) or 18 * len(exps)
         extra = n_in * SCA_SIZE * SCA_SIZE * (
-            _OVERLAP_BYTES_PER_PX + (4 if outlier is not None else 0))
+            _OVERLAP_BYTES_PER_PX + (4 if outlier is not None
+                                     or (overlap_opts or {}).get('halo_level')
+                                     else 0))
         _log(f"--sky {sky}{' + --outlier-reject' if outlier else ''}: up to {extra / 1e9:.0f} GB more scratch for "
              f"{n_in} saved input(s)")
     if selfcal:
@@ -3494,11 +3497,13 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         acc = _Accumulators(grid, scratch)
         oopts = dict(overlap_opts or {})
         halo_x = oopts.pop('halo_exclude', None)
+        halo_l = oopts.pop('halo_level', None)
         if halo_x is not None and (sky_solve_only or oopts.get('surface')):
             raise ValueError("--halo-exclude needs one job, without "
                              "--sky-surface")
         store = (_OverlapStore(scratch, save=not sky_solve_only,
-                               keep_var=outlier is not None or halo_x is not None)
+                               keep_var=(outlier is not None or halo_x is not None
+                                         or halo_l is not None))
                  if overlap or outlier is not None or halo_x is not None
                  else None)
         members, rows, units, skies = accumulate_group(
@@ -3509,12 +3514,40 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             pattern=pattern, flat=flat, clean=clean, zp=zp,
             sky_offsets=sky_offsets, drizzle=drizzle)
         del pattern
+        if halo_l is not None:
+            halo_rows = roman_halo_level.find_glow(store, grid, OVERLAP_BIN,
+                                                   **halo_l)
+            for r in halo_rows:
+                sat = f" ({r['star_n_sat']} saturated px)" if r['star_n_sat'] else ''
+                exc = (f"excess {r['excess']} x "
+                       f"{'sky' if r['star'] == 'fan' else 'halo'} "
+                       if r['excess'] != '' else '')
+                _log(f"--halo-level: {r['ra']:.5f} {r['dec']:+.5f}{sat}: "
+                     f"{r['visit_id']}/{r['exposure']} SCA {r['in_sca']}: "
+                     f"{exc}-> {r['action']} ({r['source']})")
+            roman_halo_level.mask_fit(store, OVERLAP_BIN)
         if overlap:
             summ = sky_overlap(store, acc, gain=sky == 'overlap-gain',
                                out_dir=out_dir, units=units or '',
                                keep_files=(outlier is not None
-                                           or halo_x is not None),
+                                           or halo_x is not None
+                                           or halo_l is not None),
                                **oopts)
+        if halo_l is not None:
+            hl = roman_halo_level.apply(store, acc)
+            os.makedirs(out_dir, exist_ok=True)
+            _write_csv(os.path.join(out_dir, roman_halo_level.HALO_CSV),
+                       halo_rows)
+            for r in halo_rows:
+                if r.get('px_removed') == 0:
+                    _log(f"WARNING: --halo-level: {r['action']} at {r['ra']:.5f} "
+                         f"{r['dec']:+.5f} took nothing out of {r['visit_id']}/"
+                         f"{r['exposure']} SCA {r['in_sca']} (no data there, or "
+                         "no other image covers it)")
+            _log(f"--halo-level: {hl['n_level']} input(s) leveled, "
+                 f"{hl['n_drop']} dropped, {hl['n_cut']} cut; "
+                 f"{hl['mpix_leveled']:.2f} Mpx that nothing else covers filled "
+                 f"at the common halo level ({roman_halo_level.HALO_CSV})")
         if halo_x is not None:
             if True:
                 hx = halo_exclude(store, acc, **{k: v for k, v in halo_x.items()
@@ -4583,6 +4616,31 @@ Examples:
     p.add_argument('--halo-exclude-factor', type=float, default=1.0,
                    metavar='F', help="--halo-exclude zone = F x the "
                    "--sky-mask-stars radius (default 1).")
+    p.add_argument('--halo-level', nargs='?', type=int, default=None,
+                   const=roman_halo_level.MIN_SAT, metavar='NSAT',
+                   help="With --sky overlap[-gain]: no detector-shaped blocks "
+                        "round very bright stars. An image with the star well "
+                        "inside it holds a second glow that no other image "
+                        "shows. For every star with at least NSAT saturated "
+                        "pixels (default "
+                        f"{roman_halo_level.MIN_SAT}), find those images, keep "
+                        "them out of the sky fit and the mosaic, and use them "
+                        "only where nothing else covers the sky, with their "
+                        "smooth light level reset to the halo the other "
+                        "images show. Cosmetic: do not measure faint extended "
+                        "light there. Also cuts the fan of light out of an "
+                        "image with a star just off its edge (100+ saturated "
+                        "pixels) where another image covers the sky. "
+                        f"Decisions in {roman_halo_level.HALO_CSV}. "
+                        "Replaces --halo-exclude and its helpers.")
+    p.add_argument('--halo-level-from', default=None, metavar='CSV',
+                   help=f"--halo-level with your own decisions: an edited "
+                        f"{roman_halo_level.HALO_CSV} (or the folder holding "
+                        "it). Column action: keep (use the image as it is), "
+                        "level (as above), drop (never use it, even if a "
+                        "hole is left) or cut (take a circle of radius_arcsec "
+                        "round ra, dec out of that image where others cover "
+                        "it). Rows can be added.")
     p.add_argument('--sky-edge-common', action='store_true',
                    help="With --sky-surface-per sca: also fit the pattern "
                         "common to all SCAs (unseen by overlaps when the "
@@ -5129,6 +5187,28 @@ Examples:
         if args.dumo:
             import roman_stack
             roman_stack.DEFAULT_DUMO = dict(jumps='clip')
+        halo_level = None
+        if args.halo_level is not None or args.halo_level_from:
+            if not args.sky.startswith('overlap'):
+                raise SystemExit("--halo-level needs --sky overlap[-gain]")
+            if (args.halo_exclude or args.sky_surface or args.outlier_reject
+                    or args.sky_solve_only or args.split_stage):
+                raise SystemExit("--halo-level needs one job, without "
+                                 "--halo-exclude, --sky-surface, "
+                                 "--outlier-reject, --sky-solve-only or "
+                                 "--split-stage")
+            nsat = (roman_halo_level.MIN_SAT if args.halo_level is None
+                    else args.halo_level)
+            if nsat < 1:
+                raise SystemExit("--halo-level NSAT must be at least 1")
+            try:
+                table = (roman_halo_level.read_table(args.halo_level_from)
+                         if args.halo_level_from else None)
+            except (OSError, ValueError) as e:
+                raise SystemExit(f"--halo-level-from: {e}")
+            halo_level = dict(min_sat=nsat, table=table)
+            import roman_stack
+            roman_stack.SAT_STARS_MIN = min(50, nsat)
         if args.halo_exclude and not args.sky_mask_stars:
             raise SystemExit("--halo-exclude needs --sky-mask-stars NSAT")
         if args.sky_mask_stars:
@@ -5183,6 +5263,7 @@ Examples:
                     star_mask=(dict(scale=args.sky_mask_scale,
                                     rmin=args.sky_mask_rmin)
                                if args.sky_mask_stars else None),
+                    halo_level=halo_level,
                     halo_exclude=(dict(scale=args.sky_mask_scale,
                                        rmin=args.sky_mask_rmin,
                                        factor=args.halo_exclude_factor,
