@@ -5,12 +5,15 @@ source catalog of Vega's SCA: quadratic fit of the tangent-plane offsets
 import os, sys, glob, json, numpy as np, pandas as pd
 out = sys.argv[1]
 EXP = '/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/01085/exposures'
+L2 = '/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/01085/l2'
 rows = []
 for p in sorted(glob.glob(os.path.join(out, 'cache', '*.json'))):
     m = json.load(open(p)); vis, f, sca = m['visit'], m['filter'].lower(), m['sca']
-    # roman-phot keeps the L4 catalogs in <exp>/l4/ (in <exp>/l2/ before issue #242)
-    cat = [c for sub in ('l4', 'l2') for c in glob.glob(
-        f'{EXP}/{vis}_0001_{f}/{sub}/r{vis}_0001_wfi{sca:02d}_{f}_cat.parquet')]
+    # roman-phot keeps the L4 catalogs in <exp>/l4/ (in <exp>/l2/ before issue #242);
+    # {L2} = local L1->L2, passes 9-18
+    name = f'r{vis}_0001_wfi{sca:02d}_{f}_cat.parquet'
+    cat = [c for d in (f'{EXP}/{vis}_0001_{f}/l4', f'{EXP}/{vis}_0001_{f}/l2', f'{L2}/{vis}_0001_{f}')
+           for c in glob.glob(f'{d}/{name}')]
     if not cat:
         print('no catalog', vis); continue
     t = pd.read_parquet(cat[0], columns=['x_centroid', 'y_centroid', 'ra_centroid', 'dec_centroid'])

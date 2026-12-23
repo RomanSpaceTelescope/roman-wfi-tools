@@ -33,8 +33,9 @@ MODE = 'tmpl'
 PIX_SR = 2.784722051476368e-13          # meta.photometry.pixel_area (sr)
 ARMS = ('A1', 'A2', 'B1', 'B2')
 SCALE_COL = {'A': 'scale_60', 'B': 'scale_0'}
-FILTERS = ('F062', 'F087', 'F146')
-FC = {'F062': '#4060c0', 'F087': '#30a060', 'F146': '#c04040'}
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import FILTERS, FC, NC, NROW, is_sat
+XT = [0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 2.3]
 _V = fits.getdata(os.path.expanduser('~/.cache/roman-grating-spec/alpha_lyr_stis_012.fits'))
 VWL, VFL = _V['WAVELENGTH'] / 1e4, _V['FLUX']               # µm, erg/s/cm²/Å
 VFNU = VFL * (VWL * 1e4) ** 2 / 2.99792458e18 * 1e23         # Jy
@@ -109,11 +110,12 @@ def main():
     print(arm_tab.to_string(float_format=lambda x: f'{x:.3g}'))
 
     # ---------------- figure: η(λ) for all filters + contrast per SCA ----------------
-    fig = plt.figure(figsize=(17, 10))
-    gs = fig.add_gridspec(2, 3, height_ratios=[1.25, 1], hspace=0.3, wspace=0.25)
+    fig = plt.figure(figsize=(5.4 * NC, 6.2 + 4.6 * NROW))
+    G = fig.add_gridspec(1 + NROW, NC, height_ratios=[1.35] + [1] * NROW, hspace=0.32, wspace=0.25)
+    gt = G[0, :].subgridspec(1, 3, wspace=0.25)
     fits_out = {}
     for i, feat in enumerate('AB'):
-        ax = fig.add_subplot(gs[0, i])
+        ax = fig.add_subplot(gt[0, i])
         allx, ally = [], []
         for f in FILTERS:
             L = ETA[(f, feat)]
@@ -127,9 +129,9 @@ def main():
             ally += list(np.nanpercentile(E[:, ok], 5, 0)) + list(np.nanpercentile(E[:, ok], 95, 0))
             ax.plot(grid, med, c=FC[f], lw=2,
                     label=f'{f}: arm contrast {feat_tab.loc[(f, feat), "C_arm_median"]:.2e}'
-                          + (' (saturated, red half)' if (f == 'F062' and feat == 'A') else ''))
+                          + (' (saturated, red half)' if is_sat(f, feat) else ''))
         for f in FILTERS:
-            if f == 'F062' and feat == 'A':
+            if is_sat(f, feat):
                 continue
             L = ETA[(f, feat)]; grid = L[0][5]
             med = np.nanmedian(np.array([e for _, _, _, e, _, _ in L]), 0)
@@ -141,27 +143,27 @@ def main():
             ax.plot(xx, np.exp(np.polyval(pf, np.log(xx / piv))), 'k--', lw=0.9)
             ax.text(piv, np.exp(pf[1]) * 1.6, f'λ$^{{{pf[0]:.1f}}}$', ha='center', fontsize=9)
         ax.set_xscale('log'); ax.set_yscale('log')
-        ax.set_xticks([0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0]); ax.set_xticklabels(['0.5', '0.6', '0.8', '1.0', '1.2', '1.5', '2.0'])
-        ax.set_xlim(0.45, 2.1)
+        ax.set_xticks(XT); ax.set_xticklabels([f'{x:g}' for x in XT])
+        ax.set_xlim(0.45, 2.4)
         ally = np.array(ally); ally = ally[np.isfinite(ally) & (ally > 0)]
         ax.set_ylim(ally.min() / 1.5, ally.max() * 1.5)
         ax.set_xlabel('λ (µm)'); ax.set_ylabel('η(λ): fraction of Vega\'s light per arm')
         ax.set_title(f'feature {feat}: efficiency η(λ) per arm', fontsize=10)
         ax.legend(fontsize=7.5, loc='lower left'); ax.grid(alpha=0.3, which='both')
     # contrast vs SCA
-    ax = fig.add_subplot(gs[0, 2])
+    ax = fig.add_subplot(gt[0, 2])
     tab = feat_tab.reset_index()
     for feat, mk in (('A', 'o'), ('B', 's')):
         t = tab[tab.feature == feat]
         ax.errorbar([FILTERS.index(f) + (0.08 if feat == 'B' else -0.08) for f in t.filt], t['dmag_arm'],
                     yerr=1.0857 * t.C_arm_sd / t.C_arm_median, fmt=mk, ms=7, capsize=3, label=f'feature {feat} (one arm)')
-    ax.set_xticks(range(3)); ax.set_xticklabels(FILTERS); ax.invert_yaxis()
+    ax.set_xticks(range(len(FILTERS))); ax.set_xticklabels(FILTERS); ax.invert_yaxis()
     ax.set_ylabel('Δm = −2.5 log₁₀(C) below Vega'); ax.grid(alpha=0.3)
     ax.set_title('in-band contrast of one arm (median, ± sd)', fontsize=9)
     ax.text(0.02, 0.03, 'F062 A: red half only (blue half saturated)', transform=ax.transAxes, fontsize=8)
     ax.legend(fontsize=8)
     for j, f in enumerate(FILTERS):
-        ax = fig.add_subplot(gs[1, j])
+        ax = fig.add_subplot(G[1 + j // NC, j % NC])
         for arm, c in zip(ARMS, ('#e8743b', '#b04a10', '#3b8fe8', '#10508f')):
             t = R[(R.filt == f) & (R.arm == arm)].groupby('sca').contrast.median()
             ax.plot(t.index, t.values, 'o-', c=c, ms=4, lw=0.8, label=arm)

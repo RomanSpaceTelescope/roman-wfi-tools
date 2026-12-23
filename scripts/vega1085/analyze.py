@@ -19,7 +19,8 @@ warnings.filterwarnings('ignore', category=RuntimeWarning)
 K0 = {'A': 375.0, 'B': 592.0}
 FEATS = {'A': ('A1', 'A2'), 'B': ('B1', 'B2')}
 MODES = ('side', 'lin', 'quad', 'ring', 'tmpl')
-FILTERS = ('F062', 'F087', 'F146')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import FILTERS, FC, fax, NC, NROW, grid_size, ylim_hi
 VEGA = os.path.expanduser('~/.cache/roman-grating-spec/alpha_lyr_stis_012.fits')
 EFF_POWER = -2.0
 MC = {'side': '#1f77b4', 'lin': '#2ca02c', 'quad': '#d62728', 'ring': '#9467bd', 'tmpl': '#ff7f0e'}
@@ -190,19 +191,19 @@ def main():
     summary = {'mode': a.mode, 'n_exposures': len(P), 'filters': {}}
 
     # ---------------- 1. edges vs SCA --------------------------------------
-    fig, ax = plt.subplots(2, 3, figsize=(16, 8), sharex=True)
+    fig, ax = plt.subplots(2 * NROW, NC, figsize=grid_size(), sharex=True, squeeze=False)
     for j, f in enumerate(FILTERS):
         for i, feat in enumerate('AB'):
             for arm, mk in zip(FEATS[feat], ('o', 's')):
                 for ps, fc in zip(sorted(E[E.filt == f]['pass'].unique()), ('full', 'none')):
                     s = E[(E.filt == f) & (E.arm == arm) & (E['pass'] == ps)].sort_values('sca')
                     for col, c in (('k_blue', '#3b6fd8'), ('k_red', '#d83b3b')):
-                        ax[i, j].plot(s.sca + (0.15 if arm[-1] == '2' else -0.15), s[col], mk, c=c,
+                        fax(ax, i, j).plot(s.sca + (0.15 if arm[-1] == '2' else -0.15), s[col], mk, c=c,
                                       mfc=c if fc == 'full' else 'none', ms=5,
                                       label=f'{col} {arm} pass {ps}' if j == 0 else None)
-            ax[i, j].set_title(f'{f} feature {feat}: k = r_edge / λ_edge')
-            ax[i, j].set_ylabel('k (px/µm)')
-        ax[1, j].set_xlabel('SCA (Vega on WFI N)'); ax[1, j].set_xticks(range(1, 19))
+            fax(ax, i, j).set_title(f'{f} feature {feat}: k = r_edge / λ_edge')
+            fax(ax, i, j).set_ylabel('k (px/µm)')
+        fax(ax, 1, j).set_xlabel('SCA (Vega on WFI N)'); fax(ax, 1, j).set_xticks(range(1, 19))
     ax[0, 0].legend(fontsize=6, ncol=2)
     plt.tight_layout(); plt.savefig(os.path.join(a.figs, f'edges_vs_sca_{a.mode}.png'), dpi=110); plt.close()
 
@@ -210,7 +211,7 @@ def main():
     fig, ax = plt.subplots(1, 2, figsize=(14, 4.8))
     K = {}
     for i, feat in enumerate('AB'):
-        for f, c in zip(FILTERS, ('#4060c0', '#30a060', '#c04040')):
+        for f, c in [(f_, FC[f_]) for f_ in FILTERS]:
             s = E[(E.filt == f) & (E.arm == feat)]
             gk = s.groupby('sca').k_red
             m, sd = gk.mean(), gk.std()
@@ -231,7 +232,7 @@ def main():
         fig, ax = plt.subplots(2, 2, figsize=(13, 8.5))
         summary['platescale'] = {}
         for i, feat in enumerate('AB'):
-            for f, c in zip(FILTERS, ('#4060c0', '#30a060', '#c04040')):
+            for f, c in [(f_, FC[f_]) for f_ in FILTERS]:
                 for col, mk in (('k_red', 'o'), ('k_blue', '^')):
                     s_ = M[(M.feature == feat) & (M.filt == f)].dropna(subset=[col])
                     if len(s_) < 4:
@@ -255,7 +256,7 @@ def main():
         plt.tight_layout(); plt.savefig(os.path.join(a.figs, f'k_vs_platescale_{a.mode}.png'), dpi=110); plt.close()
 
     # ---------------- 2. spectra -------------------------------------------
-    fig, ax = plt.subplots(2, 3, figsize=(17, 8.5))
+    fig, ax = plt.subplots(2 * NROW, NC, figsize=grid_size(5.6, 4.3), squeeze=False)
     for j, f in enumerate(FILTERS):
         lo, hi, _ = g.band(f)
         grid = np.arange(lo - 0.12, hi + 0.12, 0.0025)
@@ -277,40 +278,42 @@ def main():
                                            'power_beyond_lambda^-2': float(p[0]), 'p_err': float(np.sqrt(cov[0, 0])),
                                            'trace_scatter_inband': float(rms_sca), 'n_traces': int(len(T))}
             for t in T:
-                ax[i, j].plot(grid, t, c='0.6', lw=0.3, alpha=0.5)
-            ax[i, j].plot(grid, med, 'k', lw=1.4, label=f'median of {len(T)} traces')
-            ax[i, j].plot(grid, mod, c='#d83b3b', lw=1.2,
+                fax(ax, i, j).plot(grid, t, c='0.6', lw=0.3, alpha=0.5)
+            fax(ax, i, j).plot(grid, med, 'k', lw=1.4, label=f'median of {len(T)} traces')
+            fax(ax, i, j).plot(grid, mod, c='#d83b3b', lw=1.2,
                           label=f'CALSPEC Vega × λ$^{{{1+EFF_POWER:g}}}$ × T(λ)\n data/model ∝ λ$^{{{p[0]:+.2f}}}$')
-            ax[i, j].axvspan(lo, hi, color='y', alpha=0.08)
-            ax[i, j].set_ylim(-0.2, 1.8 if f != 'F146' else 2.6)
-            ax[i, j].set_title(f'{f} feature {feat} (k ≈ {kk:.0f} px/µm)')
-            ax[i, j].legend(fontsize=7, loc='upper right'); ax[i, j].set_xlabel('λ (µm)')
+            fax(ax, i, j).axvspan(lo, hi, color='y', alpha=0.08)
+            fax(ax, i, j).set_ylim(-0.2, ylim_hi(f))
+            fax(ax, i, j).set_title(f'{f} feature {feat} (k ≈ {kk:.0f} px/µm)')
+            fax(ax, i, j).legend(fontsize=7, loc='upper right'); fax(ax, i, j).set_xlabel('λ (µm)')
             pd.DataFrame({'lam_um': grid, 'median': med, 'err': err, 'n': n, 'model': mod, 'ratio': ratio}
                          ).to_csv(os.path.join(a.out, f'spectra_{f}_{feat}_{a.mode}.csv'), index=False)
             np.savez(os.path.join(a.out, f'traces_{f}_{feat}_{a.mode}.npz'), lam=grid, T=T,
                      sca=[l[0] for l in lab], pas=[l[1] for l in lab], arm=[l[2] for l in lab])
-        ax[0, j].set_ylabel('flux / in-band median'); ax[1, j].set_ylabel('flux / in-band median')
+        fax(ax, 0, j).set_ylabel('flux / in-band median'); fax(ax, 1, j).set_ylabel('flux / in-band median')
     fig.suptitle(f'PID 1085: Vega grating spectra, every exposure and arm (grey), λ from the dispersion refit (lines vs CALSPEC) × each exposure\'s pixel scale; background "{a.mode}"')
     plt.tight_layout(); plt.savefig(os.path.join(a.figs, f'vega_spectra_{a.mode}.png'), dpi=120); plt.close()
 
     # same, λ = r / (filter median k): shows what the per-exposure edge mapping buys
-    fig, ax = plt.subplots(2, 3, figsize=(17, 8.5))
+    fig, ax = plt.subplots(2 * NROW, NC, figsize=grid_size(5.6, 4.3), squeeze=False)
     for j, f in enumerate(FILTERS):
         lo, hi, _ = g.band(f)
         grid = np.arange(lo - 0.12, hi + 0.12, 0.0025)
         for i, feat in enumerate('AB'):
             for mapping, c in (('median', '#d83b3b'), ('k_red', '#3b6fd8'), ('edges', 'k'), ('refit', '#e8a33b')):
+                if mapping == 'refit' and not REFIT:
+                    continue          # first pass, before refit_dispersion.py
                 T, _ = spectra(P, E, a.mode, grid, feat, f, mapping)
-                ax[i, j].plot(grid, np.nanstd(T, 0), c=c, lw=1,
+                fax(ax, i, j).plot(grid, np.nanstd(T, 0), c=c, lw=1,
                               label={'median': 'one k per filter', 'k_red': 'own red-edge k',
                                      'edges': 'own two edges', 'refit': 'refit θ, ρ0 × own pixel scale'}[mapping])
-            ax[i, j].set_ylim(0, 0.6); ax[i, j].axvspan(lo, hi, color='y', alpha=0.08)
-            ax[i, j].set_title(f'{f} {feat}: scatter between traces'); ax[i, j].set_xlabel('λ (µm)')
-            ax[i, j].legend(fontsize=7)
+            fax(ax, i, j).set_ylim(0, 0.6); fax(ax, i, j).axvspan(lo, hi, color='y', alpha=0.08)
+            fax(ax, i, j).set_title(f'{f} {feat}: scatter between traces'); fax(ax, i, j).set_xlabel('λ (µm)')
+            fax(ax, i, j).legend(fontsize=7)
     plt.tight_layout(); plt.savefig(os.path.join(a.figs, f'mapping_scatter_{a.mode}.png'), dpi=110); plt.close()
 
     # ---------------- 3. background (halo) models --------------------------
-    fig, ax = plt.subplots(2, 3, figsize=(17, 8))
+    fig, ax = plt.subplots(2 * NROW, NC, figsize=grid_size(5.6, 4.1), squeeze=False)
     halo = {}
     for j, f in enumerate(FILTERS):
         lo, hi, _ = g.band(f)
@@ -320,16 +323,16 @@ def main():
             for mode in MODES:
                 T, _ = spectra(P, E, mode, grid, feat, f)
                 med, _, _ = robust(T)
-                ax[i, j].plot(grid, med, c=MC[mode], lw=1, label=mode)
+                fax(ax, i, j).plot(grid, med, c=MC[mode], lw=1, label=mode)
                 out_b = (grid > lo - 0.10) & (grid < lo - 0.03)
                 out_r = (grid > hi + 0.03) & (grid < hi + 0.10)
                 halo[f'{f}_{feat}_{mode}'] = {'blue_out': float(np.nanmedian(med[out_b])),
                                               'red_out': float(np.nanmedian(med[out_r])),
                                               'trace_scatter': float(np.nanmedian(np.nanstd(T[:, (grid > lo + .02) & (grid < hi - .02)], 0)))}
-            ax[i, j].axhline(0, c='k', lw=0.5); ax[i, j].axvspan(lo, hi, color='y', alpha=0.08)
-            ax[i, j].set_ylim(-0.3, 1.8 if f != 'F146' else 2.6)
-            ax[i, j].set_title(f'{f} {feat}: median spectrum per background model'); ax[i, j].legend(fontsize=7)
-            ax[i, j].set_xlabel('λ (µm)')
+            fax(ax, i, j).axhline(0, c='k', lw=0.5); fax(ax, i, j).axvspan(lo, hi, color='y', alpha=0.08)
+            fax(ax, i, j).set_ylim(-0.3, ylim_hi(f))
+            fax(ax, i, j).set_title(f'{f} {feat}: median spectrum per background model'); fax(ax, i, j).legend(fontsize=7)
+            fax(ax, i, j).set_xlabel('λ (µm)')
     plt.tight_layout(); plt.savefig(os.path.join(a.figs, 'background_models.png'), dpi=110); plt.close()
     summary['background_models'] = halo
     json.dump(summary, open(os.path.join(a.out, f'summary_{a.mode}.json'), 'w'), indent=1)

@@ -356,6 +356,43 @@ def _visit_excluded(vid, patterns):
                              for p in str(patterns).split(',') if p.strip())
 
 
+def _parse_programs(text):
+    """'1084' -> 1084, '1084,1035' -> (1035, 1084). One program stays an int,
+    so single-program callers are unchanged."""
+    try:
+        progs = tuple(sorted({int(p) for p in str(text).split(',') if p.strip()}))
+    except ValueError:
+        raise ValueError(f'programs must be integers: {text!r}')
+    if not progs:
+        raise ValueError(f'no program in {text!r}')
+    return progs[0] if len(progs) == 1 else progs
+
+
+def _merge_results(parts):
+    """One DataResults from several (one search per program)."""
+    from astropy.table import vstack
+    parts = [r for r in parts if r is not None]
+    full = [r for r in parts if r.n_results]
+    if not full:
+        return parts[0]
+
+    def _stack(tabs):
+        tabs = [t for t in tabs if t is not None and len(t)]
+        if not tabs:
+            return None
+        return tabs[0] if len(tabs) == 1 else vstack(
+            tabs, join_type='outer', metadata_conflicts='silent')
+
+    first = full[0]
+    products = (None if any(r.products is None for r in full)
+                else _stack([r.products for r in full]))
+    return DataResults(
+        search={**first.search, 'program': [r.search.get('program') for r in full]},
+        data_level=first.data_level, results=_stack([r.results for r in full]),
+        products=products, filtered=_stack([r.filtered for r in full]),
+        missions=first.missions, kind_names=first.kind_names)
+
+
 def _parse_plans(text):
     """'3' -> 3, '3,5' -> (3, 5). A single plan stays an int, so one-plan callers are unchanged."""
     try:
@@ -1570,6 +1607,25 @@ def list_data(
     if isinstance(execution_plan, tuple):
         plans, execution_plan = execution_plan, None
 
+    if isinstance(program, tuple) and l2_dir is None:
+        if missions is None:
+            with _timed("Authenticating with MAST"):
+                missions = connect(token=token, server=server)
+        kw = dict(execution_plan=plans or execution_plan, pass_=pass_,
+                  segment=segment, observation=observation, visit=visit,
+                  detector=detector, visit_id=visit_id, exposure=exposure,
+                  optical_element=optical_element, exposure_type=exposure_type,
+                  product_type=product_type, sca_only=sca_only,
+                  data_level=data_level, kinds=kinds, columns=columns,
+                  missions=missions, enumerate_products=enumerate_products,
+                  days=days, start_date=start_date,
+                  exclude_visit_id=exclude_visit_id, ma_table=ma_table)
+        parts = []
+        for p in program:
+            _log(f"program {p}:")
+            parts.append(list_data(program=p, **kw))
+        return _merge_results(parts)
+
     if l2_dir is not None:
         if kinds is not None or data_level not in (2, None):
             raise ValueError('local L2 files (l2_dir) are _cal only: '
@@ -1850,6 +1906,41 @@ class LocalMissions:
         return 'COMPLETE', None, None
 
 
+class ReplaceMissions:
+    """MAST session with some files swapped for local copies (`--l2-replace`).
+
+    The search and every file not in `paths` go to MAST as usual; a file
+    whose name is in `paths` ({filename: path}, e.g. halo-subtracted L2 of
+    the same exposures) is read from disk instead. Everything else
+    (attributes, product lists) is delegated to the wrapped session.
+    """
+    is_local = False
+
+    def __init__(self, missions, paths):
+        self.missions = missions
+        self.local = LocalMissions(paths)
+        self.used = set()
+
+    def _has(self, uri):
+        return os.path.basename(str(uri)) in self.local.paths
+
+    def read_product(self, uri, **kwargs):
+        if self._has(uri):
+            self.used.add(os.path.basename(str(uri)))
+            return self.local.read_product(uri, **kwargs)
+        return self.missions.read_product(uri, **kwargs)
+
+    def download_file(self, uri, **kwargs):
+        if self._has(uri):
+            return self.local.download_file(uri, **kwargs)
+        return self.missions.download_file(uri, **kwargs)
+
+    def __getattr__(self, name):
+        if name in ('missions', 'local', 'used'):   # not set yet (unpickling)
+            raise AttributeError(name)
+        return getattr(self.missions, name)
+
+
 def find_local_l2(paths):
     """{filename: path} for every per-SCA `*_cal.asdf` under `paths`.
 
@@ -1965,7 +2056,9 @@ def list_local(paths, *, program=None, execution_plan=None, pass_=None,
         m = _LOCAL_FILE_RE.match(fn)
         vid = m.group('visit_id')
         parts = parse_visit_id(vid)
-        if any(v is not None and parts[k] != int(v) for k, v in want.items()):
+        if any(v is not None and (parts[k] not in v if isinstance(v, tuple)
+                                  else parts[k] != int(v))
+               for k, v in want.items()):
             continue
         if plans is not None and parts['execution_plan'] not in plans:
             continue
@@ -2671,8 +2764,11 @@ def add_list_data_args(parser):
     Shared by every CLI that needs to look up MAST data (roman_mast, roman_fits, …).
     Keeps flag names / help text in one place.
     """
-    parser.add_argument('--program',         type=int, default=None,
-                        help='APT program ID, e.g. 1062')
+    parser.add_argument('--program',         type=_parse_programs, default=None,
+                        metavar='N[,N...]',
+                        help='APT program ID, e.g. 1062; several comma-separated '
+                             '(e.g. 1084,1035,1036) select all of them '
+                             '(one MAST search each)')
     parser.add_argument('--execution-plan',  dest='execution_plan',
                         type=_parse_plans, default=None, metavar='N[,N...]',
                         help='Execution plan number within the program; '
@@ -2750,6 +2846,27 @@ def add_list_data_args(parser):
                              "E.g. roman-l1-batch's <root>/<program>/l2. "
                              'The filters above still select among them; '
                              'no MAST login is needed.')
+    parser.add_argument('--l2-replace',      dest='l2_replace', action='append',
+                        default=None, metavar='PATH',
+                        help='Search and stream from MAST as usual, but read '
+                             'any file whose name is found under PATH (folder, '
+                             'list or file, as --l2-dir; repeatable) from '
+                             'disk instead, e.g. halo-subtracted copies of a '
+                             'few L2. Not with --l2-dir.')
+    parser.add_argument('--exposure-list',   dest='exposure_list', action='append',
+                        default=None, metavar='FILE',
+                        help='Keep only the exposures listed in FILE '
+                             '(repeatable; MAST or --l2-dir alike): a CSV with a '
+                             'fileSetName, filename or visit_id + exposure '
+                             "column (rows with use = False are skipped), or a "
+                             'text file of fileSetNames / file names, one per '
+                             'line. Exposure-level: any SCA name of an exposure '
+                             'selects all its SCAs.')
+    parser.add_argument('--exposure-list-keep-other-programs',
+                        dest='exposure_list_other', action='store_true',
+                        help='--exposure-list only filters the programs it '
+                             'names; exposures of any other program are kept '
+                             '(e.g. all of 1084 + a vetted list of extras).')
     parser.add_argument('--days',            type=float, default=None,
                         metavar='N',
                         help='Keep only exposures from the last N days (UTC). '
@@ -2759,6 +2876,82 @@ def add_list_data_args(parser):
                         help='Keep only exposures on or after DATE '
                              '(ISO-8601, e.g. 2025-01-15 or 2025-01-15T12:00:00 UTC). '
                              'Mutually exclusive with --days.')
+
+
+_EXPOSURE_KEY_RE = re.compile(r'r?(?P<visit_id>\d{19})_(?P<exposure>\d{4})')
+
+
+def read_exposure_list(paths):
+    """Set of exposure keys 'r<visit_id>_<exp>' from `--exposure-list` files.
+
+    CSV (first line has a comma and a known column): fileSetName, filename,
+    or visit_id + exposure; a `use` column drops rows that are not true.
+    Anything else: one fileSetName / file name / path per line, # comments.
+    """
+    import csv
+    if isinstance(paths, (str, os.PathLike)):
+        paths = [paths]
+    keys = set()
+
+    def _add(text, where):
+        m = _EXPOSURE_KEY_RE.search(os.path.basename(str(text).strip()))
+        if m:
+            keys.add(f"r{m.group('visit_id')}_{m.group('exposure')}")
+        elif str(text).strip():
+            _log(f'WARNING: --exposure-list {where}: no exposure in {text!r}')
+
+    for path in paths:
+        with open(os.path.expanduser(path), newline='') as fh:
+            head = fh.readline()
+            fh.seek(0)
+            cols = [c.strip() for c in head.split(',')]
+            if len(cols) > 1 and {'fileSetName', 'filename', 'visit_id'} & set(cols):
+                for i, row in enumerate(csv.DictReader(fh), start=2):
+                    use = str(row.get('use', 'true')).strip().lower()
+                    if use in ('false', '0', 'no', 'n', 'f'):
+                        continue
+                    if row.get('fileSetName'):
+                        _add(row['fileSetName'], f'{path}:{i}')
+                    elif row.get('filename'):
+                        _add(row['filename'], f'{path}:{i}')
+                    else:
+                        _add(f"{row['visit_id']}_{int(row['exposure']):04d}",
+                             f'{path}:{i}')
+            else:
+                for i, line in enumerate(fh, start=1):
+                    line = line.split('#', 1)[0].strip()
+                    if line:
+                        _add(line, f'{path}:{i}')
+    return keys
+
+
+def _keep_exposures(res, keys, keep_other_programs=False):
+    """`res` with only the exposures in `keys` (read_exposure_list);
+    `keep_other_programs`: programs with no key in `keys` are kept whole."""
+    listed = {k[1:6] for k in keys}          # 'r01035...' -> '01035'
+
+    def _key(name):
+        m = _EXPOSURE_KEY_RE.search(os.path.basename(str(name)))
+        if not m:
+            return None
+        k = f"r{m.group('visit_id')}_{m.group('exposure')}"
+        if keep_other_programs and m.group('visit_id')[:5] not in listed:
+            keys.add(k)
+        return k
+
+    if res.results is None or not len(res.results):
+        return res
+    n_exp = res.n_exposures
+    res.results = res.results[[_key(f) in keys for f in res.results['fileSetName']]]
+    for attr in ('filtered', 'products'):
+        tab = getattr(res, attr)
+        if tab is not None and len(tab) and 'filename' in tab.colnames:
+            setattr(res, attr, tab[[_key(f) in keys for f in tab['filename']]])
+    res._exposures_cache = res._coadd_cache = None
+    found = {e for e in (_key(f) for f in res.results['fileSetName']) if e}
+    _log(f'--exposure-list: {len(keys)} exposure(s) listed or kept, kept {res.n_exposures} '
+         f'of {n_exp} found; {len(keys - found)} listed but not found')
+    return res
 
 
 def list_data_from_args(args, missions=None):
@@ -2782,7 +2975,9 @@ def list_data_from_args(args, missions=None):
             k.strip() for k in raw.split(',') if k.strip()
         ]
 
-    return list_data(
+    if getattr(args, 'l2_replace', None) and getattr(args, 'l2_dir', None):
+        raise ValueError('--l2-replace and --l2-dir cannot be combined')
+    res = list_data(
         program=args.program,
         execution_plan=args.execution_plan,
         pass_=args.pass_,
@@ -2809,6 +3004,17 @@ def list_data_from_args(args, missions=None):
         ma_table=getattr(args, 'ma_table', None),
         missions=missions,
     )
+    if getattr(args, 'exposure_list', None):
+        res = _keep_exposures(res, read_exposure_list(args.exposure_list),
+                              getattr(args, 'exposure_list_other', False))
+    if getattr(args, 'l2_replace', None):
+        paths = find_local_l2(args.l2_replace)
+        have = set(res.filenames) if hasattr(res, 'filenames') else None
+        n_in = len(paths) if have is None else len(set(paths) & have)
+        _log(f'--l2-replace: {len(paths)} local file(s), {n_in} of them in '
+             f'this search, read from disk instead of MAST')
+        res.missions = ReplaceMissions(res.missions, paths)
+    return res
 
 
 def print_kinds():

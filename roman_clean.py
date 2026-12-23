@@ -284,6 +284,17 @@ def defect_map(min_image, levels=((-0.05, 0.05, 100), (-0.035, 0.04, 1000)),
     return mask
 
 
+def hot_pixel_map(min_image, nsigma=5.0):
+    """Single pixels of a minimum image more than `nsigma` x its robust
+    scatter above its median. The minimum over dithered exposures has no
+    sky sources left, so a pixel still high is high in every exposure:
+    a hot pixel the DQ array misses (e.g. WFI10's edge band in 1084)."""
+    v = min_image - np.nanmedian(min_image)
+    sigma = 1.4826 * float(np.nanmedian(np.abs(v[::5, ::5])))
+    with np.errstate(invalid='ignore'):
+        return v > nsigma * sigma
+
+
 # ---------------------------------------------------------------------------
 # PSF models
 # ---------------------------------------------------------------------------
@@ -959,6 +970,11 @@ def run_badmap(args):
             _log(f'SCA {sca:02d}: {n} file(s), need {args.min_files}; no mask')
             continue
         mask = defect_map(low)
+        if args.hot_sigma:
+            hot = hot_pixel_map(low, args.hot_sigma)
+            _log(f'SCA {sca:02d}: {int((hot & ~mask).sum())} single hot px '
+                 f'(> {args.hot_sigma:g} sigma in the minimum image)')
+            mask |= hot
         if mask.mean() > args.max_frac:
             _log(f'SCA {sca:02d}: {100 * mask.mean():.1f} % of the SCA would be '
                  f'masked (over --max-frac {args.max_frac:g}): not defects. No mask '
@@ -1003,6 +1019,9 @@ def main(argv=None):
                    help='Write no mask above this fraction of the SCA (default 0.05)')
     b.add_argument('--no-circles', action='store_true',
                    help='Leave the built-in defect circles out of the masks')
+    b.add_argument('--hot-sigma', type=float, default=None, metavar='K',
+                   help='Also mask single pixels more than K sigma above the median '
+                        'of the minimum image (hot pixels missing from DQ; off by default)')
     b.add_argument('--save-min', action='store_true',
                    help='Also write the minimum image, minimage_NN.fits')
     args = ap.parse_args(argv)

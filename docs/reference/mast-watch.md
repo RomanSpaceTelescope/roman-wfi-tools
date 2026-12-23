@@ -85,7 +85,7 @@ flowchart LR
    opaque, with white outside the data; white regions that touch a tile's
    edge are made transparent (white star cores inside the data stay). Every
    skycell gets the latest visit's tile; tiles of earlier visits then fill
-   in skycells the latest visit covers only in part, up to 400 tiles per
+   in skycells the latest visit covers only in part, up to 1000 tiles per
    picture (`--l3-max-tiles`), pasted in time order so the latest visit is
    on top. A field that spans several projection cells is merged onto the
    grid of the cell with the most tiles (the others resampled, nearest
@@ -142,7 +142,7 @@ A week page has:
 | `--no-l3` | No L3 pictures |
 | `--l3-size thumb\|preview` | MAST's 256-px thumbnails (default) or 1080-px previews (15× the download, sharper) |
 | `--l3-filters N` | L3 pictures for at most N filters per group, those with the most tiles (default 1) |
-| `--l3-max-tiles N` | At most N tile previews per picture: every skycell once, then earlier visits filling in (default 400, ~35 MB of thumbnails) |
+| `--l3-max-tiles N` | At most N tile previews per picture: every skycell once, then earlier visits filling in (default 1000, ~85 MB of thumbnails; the first part, one tile per skycell, is never cut, so a small N leaves holes where the latest visit covers a skycell only in part) |
 | `--l3-days D` | Keep asking MAST for L3 tiles until D days after a group (default `--days`) |
 | `--l3-recheck-hours H` | Ask again for a group without L3 tiles after H hours (default 6) |
 | `--max-l3 N` | At most N groups checked for L3 tiles per poll, newest first (default 40) |
@@ -154,7 +154,7 @@ A week page has:
 - **Cost.** A poll with nothing new is one MAST search (~20–40 s). A new
   group costs one CDS cutout (~2 s, ~100 kB) and, for imaging, one MAST search
   for its L3 tiles (~3 s) plus the thumbnails: 75–120 kB each on average, so
-  ~8 MB for a WFI field in one filter, up to ~35 MB at the 400-tile limit
+  ~8 MB for a WFI field in one filter, up to ~35 MB at the 1000-tile limit
   (groups of many dithered visits). `--l3-size preview` is ~10× that.
 - **L3 tiles come later.** MAST makes the L3 visit coadds after the L2 files,
   often a day or more later; until then the entry says "none yet" with the

@@ -70,7 +70,7 @@ and `roman-color` take these. `roman-view-sca` has its own, shorter set
 | --- | --- |
 | `--visit-id ID` | Full 19-digit visit ID, or a wildcard such as `01062010010010*` (pass 1 of 1062). The most reliable way to pin a visit. |
 | `--exclude-visit-id PATTERNS` | Drop exposures whose visit ID matches any of these comma-separated wildcards, e.g. `'0105501001001003*'` (observation 3 of 1055). Applied after the MAST query, so it works with `--detector`, and with `--l2-dir`. |
-| `--program N` | APT program |
+| `--program N[,N...]` | APT program; several comma-separated (`1084,1035,1036`) = one MAST search each, merged (with `--l2-dir`: files of any of them) |
 | `--execution-plan`, `--pass`, `--segment`, `--observation`, `--visit` | The visit-ID fields one at a time. `--execution-plan` also takes several plans, e.g. `3,5`: the program is queried once and the other plans are dropped afterwards (costs more rows, so check the 5000-row cap on big programs) |
 | `--exposure N` | Exposure number inside the visit (MAST filters on it) |
 | `--filter F158` | Optical element (alias of `--optical-element`) |
@@ -85,6 +85,9 @@ and `roman-color` take these. `roman-view-sca` has its own, shorter set
 | `--product-type l2\|p_visit_coadd\|any` | Which row family MAST returns. `any` = no product_type filter, not even the one `--kinds` implies (needed for 1024 pass 27 L1: those rows have no product_type, so `--kinds uncal` alone finds nothing; add `--enumerate-products`) |
 | `--enumerate-products` | Ask MAST for the real file list instead of building file names from `fileSetName`. Slow on wide searches; rarely needed. |
 | `--l2-dir PATH` | Read local L2 `_cal.asdf` files instead of MAST ([below](#local-l2-files---l2-dir)) |
+| `--exposure-list FILE` | Keep only these exposures: a CSV with `fileSetName`, `filename` or `visit_id` + `exposure` (rows with `use` = False skipped; e.g. `notes/candidates_p1084_supermosaic_2026-12-22.csv`) or a text file of names, one per line. Repeatable; works with MAST and `--l2-dir` |
+| `--exposure-list-keep-other-programs` | `--exposure-list` only filters the programs it names; other programs are kept whole (all of 1084 + a vetted list of extras) |
+| `--l2-replace PATH` | Search and stream from MAST, but read any file whose name is found under PATH from disk (e.g. a few halo-subtracted L2); not with `--l2-dir` |
 | `--server URL` | Another MAST host. The default, production `mast.stsci.edu`, holds the commissioning data. |
 | `--quiet`, `--color auto\|always\|never`, `--no-color` | Less progress output; terminal colours |
 

@@ -25,3 +25,12 @@ sbatch scripts/color1089/run.sbatch     # job 95454: mem-big-st, 1 node, 8 CPU, 
 ```
 Test (job 95452, 2′ radius around RA 84.585 Dec −69.122, mem-med 4 CPU): 2184² px PNG in < 2 min, no seams, stars and filaments sharpened.
 Future use on any composite: same command with another JSON and mosaic folder.
+
+## 2026-12-17: rerun with `p1089_pass_45_mosaic_color2.json`
+`sbatch scripts/color1089/run_color2.sbatch` (job 96306, same resources: mem-big-st, 8 CPU, 300 GB, 12 h) =
+`roman-zoom --color-json $D/p1089_pass_45_mosaic_color2.json $D --usm 15,1 --format png,html,tiff --png-bin 4,8 --name p1089_pass45_color2_usm15 --out-dir $D/zoom_usm15_color2`.
+
+## 2026-12-19: ep9 pass 2 full_gain, zoom pyramid only
+`sbatch scripts/color1089/run_ep9_pass2_full_gain.sbatch` (mem-big-st, 8 CPU, 300 GB, 12 h) =
+`roman-zoom --color-json $D/p1089_northamerica_mosaic_color.json $D --usm 15,1 --format html --name p1089_ep9_pass2_full_gain_color_usm15 --out-dir $D/zoom_usm15`
+(D = s3-nexus/01089/mosaics/ep9_pass2_full_gain; F062/F106/F184/F213 `_n84`; no bin-1 PNG, no tiff).

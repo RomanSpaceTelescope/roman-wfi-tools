@@ -11,7 +11,9 @@ from roman_phot import _WFI_SCA_LAYOUT as LAY
 plt.rcParams.update({'font.family': 'serif', 'font.size': 10})
 out, figs = sys.argv[1:3]
 T = pd.read_csv(os.path.join(out, 'edges_lambda_vs_sca.csv'))
-EDGES = [('F062', 'blue'), ('F062', 'red'), ('F087', 'blue'), ('F087', 'red'), ('F146', 'blue'), ('F146', 'red')]
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import FILTERS
+EDGES = [(f, s) for f in FILTERS for s in ('blue', 'red')]
 cmap = plt.cm.RdBu_r
 
 
@@ -47,24 +49,48 @@ def draw(ax, vals, lim, title, n=None):
         if np.isfinite(v):
             ax.text(X, y - 3, f'{v:+.0f}', ha='center', va='center', fontsize=9.5, weight='bold',
                     color='white' if abs(v) > 0.6 * lim else 'k')
-    ax.set_xlim(-140, 140); ax.set_ylim(-100, 70); ax.set_aspect('equal'); ax.axis('off')
+    ax.set_xlim(-140, 140); ax.set_ylim(-112, 70); ax.set_aspect('equal'); ax.axis('off')
     ax.set_title(title, fontsize=9.5)
 
 
-fig, axes = plt.subplots(len(EDGES), 3, figsize=(15, 3.1 * len(EDGES)))
+nr = len(FILTERS)                 # one row per filter: blue (3 maps) | red (3 maps)
+fig, axes = plt.subplots(nr, 6, figsize=(30, 3.1 * nr), squeeze=False)
 for i, (filt, side) in enumerate(EDGES):
     r = per_sca(filt, side)
     if r is None:
         continue
     data, model, diff, ref, n = r
-    lim = 50 if (filt == 'F146' and side == 'red') else 25
-    draw(axes[i, 0], data, lim, f'{filt} {side} edge (λ ≈ {ref:.4f} µm): measured Δλ (Å)')
-    draw(axes[i, 1], model, lim, f'STPSF per-SCA prediction (Å), p2p {model.max() - model.min():.0f} Å')
-    draw(axes[i, 2], diff, lim, f'measured − STPSF (Å), rms {np.nanstd(diff):.1f} Å')
+    lim = max(25, 5 * np.ceil(np.nanmax(np.abs(model.values)) / 5))   # wide enough for the STPSF pattern
+    row, c0 = i // 2, 3 * (i % 2)
+    draw(axes[row, c0], data, lim, f'{filt} {side} edge (λ ≈ {ref:.4f} µm): measured Δλ (Å)')
+    draw(axes[row, c0 + 1], model, lim, f'STPSF per-SCA prediction (Å), p2p {model.max() - model.min():.0f} Å')
+    draw(axes[row, c0 + 2], diff, lim, f'measured − STPSF (Å), rms {np.nanstd(diff):.1f} Å')
     sm = plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(-lim, lim))
-    cb = fig.colorbar(sm, ax=axes[i, :], fraction=0.012, pad=0.01)
+    cb = fig.colorbar(sm, ax=axes[row, c0:c0 + 3], fraction=0.02, pad=0.01)
     cb.set_label('Å', fontsize=9)
 fig.suptitle('PID 1085 Vega: filter band-edge wavelength per SCA from the PSF grating streaks vs STPSF\n'
              '(shift from the median over SCAs; grey = no reliable edge; features A and B combined)', fontsize=12, y=0.92)
 plt.savefig(os.path.join(figs, 'money_edge_lambda_fpa.png'), dpi=110, bbox_inches='tight')
 print('ok')
+
+# ---- one figure per filter: rows = blue / red edge; columns = measured, STPSF, measured − STPSF
+os.makedirs(os.path.join(figs, 'edge_lambda_fpa'), exist_ok=True)
+for filt in FILTERS:
+    fig, axes = plt.subplots(2, 3, figsize=(16, 7.2), squeeze=False)
+    for row, side in enumerate(('blue', 'red')):
+        r = per_sca(filt, side)
+        if r is None:
+            for a in axes[row]: a.axis('off')
+            continue
+        data, model, diff, ref, n = r
+        lim = max(25, 5 * np.ceil(np.nanmax(np.abs(model.values)) / 5))
+        draw(axes[row, 0], data, lim, f'{side} edge (λ ≈ {ref:.4f} µm): measured Δλ (Å), {int(n.sum())} edges')
+        draw(axes[row, 1], model, lim, f'STPSF per-SCA prediction (Å), p2p {model.max() - model.min():.0f} Å')
+        draw(axes[row, 2], diff, lim, f'measured − STPSF (Å), rms {np.nanstd(diff):.1f} Å')
+        sm = plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(-lim, lim))
+        fig.colorbar(sm, ax=axes[row, :], fraction=0.02, pad=0.01).set_label('Δλ (Å)', fontsize=9)
+    fig.suptitle(f'PID 1085 Vega, {filt}: band-edge wavelength per SCA from the grating streaks vs STPSF\n'
+                 'shift from the median over SCAs; features A and B combined, each shifted by its median offset; grey = no reliable edge',
+                 fontsize=11, y=0.99)
+    p = os.path.join(figs, 'edge_lambda_fpa', f'edge_lambda_fpa_{filt}.png')
+    plt.savefig(p, dpi=130, bbox_inches='tight'); plt.close(fig); print(p)

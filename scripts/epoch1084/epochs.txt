@@ -1,0 +1,25 @@
+# plan filter   (PID 1084 filter epochs: one per visit in which the filter was used; DeepField1084 Table tab:epochs)
+02 F158
+02 F184
+03 F129
+03 F184
+04 F158
+05 F158
+05 F129
+05 F184
+06 F158
+06 F106
+06 F184
+08 F158
+08 F087
+08 F184
+09 F158
+09 F184
+10 F158
+10 F129
+10 F184
+12 F158
+13 F158
+13 F106
+13 F129
+13 F184

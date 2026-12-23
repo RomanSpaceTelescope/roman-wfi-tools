@@ -5,11 +5,12 @@ roman-phot point_sources.csv stars (real WCS incl. roll), then test a grid of po
 each box: covered if the inverse-mapped pixel lies inside 0..4087. Sum exptime per point.
 """
 import glob, numpy as np, pandas as pd
-P = 's3-nexus/01084/mosaics_selfcal/filter_F158_n185/'
+import os
+P = os.environ.get('FIG_DIR', 's3-nexus/01084/mosaics_selfcal/filter_F158_n185').rstrip('/') + '/'
 H = lambda h, m, s: 15 * (h + m / 60 + s / 3600)
 D = lambda d, m, s: d + m / 60 + s / 3600
-BOX = {'Cutout 1': (H(17, 40, 0.1), H(17, 40, 46.2), D(73, 5, 7), D(73, 8, 15)),
-       'Cutout 2': (H(17, 33, 15.8), H(17, 34, 18.6), D(72, 57, 8), D(73, 0, 30))}
+BOX = {'Cutout 1': (15 * 17.680444, 15 * 17.664519, 73.080916, 73.148747),   # Pixel Clarity patch1/2_figure.png
+       'Cutout 2': (15 * 17.570630, 15 * 17.555584, 72.936806, 73.001356)}
 mem = pd.read_csv(P + 'mosaic_members.csv', dtype={'visit_id': str})
 used = pd.read_csv(P + 'mosaic_inputs.csv', dtype={'visit_id': str})
 used = set(zip(used.visit_id[used.used], used.exposure[used.used], used.in_sca[used.used]))
@@ -57,10 +58,3 @@ for k, (r, d, t, n) in grids.items():
     print(f'{k}: mean time {t.mean():.0f} s = {t.mean()/3600:.2f} h '
           f'(min {t.min():.0f}, max {t.max():.0f}); mean NEXP {n.mean():.1f} '
           f'(min {n.min():.0f}, max {n.max():.0f})')
-# cross-check: mosaic NEXP map (24x binned) at the same points
-from astropy.io import fits; from astropy.wcs import WCS
-nx = np.load(P + 'F158_nexp_bin24.npy')
-w = WCS(fits.Header.fromstring(str(np.load(P + 'F158_figure_bin24.npz')['header'])))
-for k, (r, d, t, n) in grids.items():
-    X, Y = w.wcs_world2pix(r, d, 0)
-    print(f'{k}: mosaic NEXP mean {nx[(Y/24).astype(int), (X/24).astype(int)].mean():.1f}')

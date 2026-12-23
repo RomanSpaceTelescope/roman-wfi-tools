@@ -5,11 +5,12 @@ Stage 1 (SLURM, reads the 14 GB mosaic once):
 Stage 2 (login node, seconds; tweak freely):
     python scripts/fig1084/f158_mosaic_figure.py plot --vmin 0.1 --vmax 3 --stretch asinh
 """
-import argparse, json, numpy as np
+import argparse, json, os, numpy as np
 from pathlib import Path
 
-D = Path('s3-nexus/01084/mosaics_selfcal/filter_F158_n185')
-MOS = D / 'filter_F158_n185_bin1.fits'
+# FIG_DIR = the mosaic folder (default: selfcal n185); satjump: .../mosaics_full_satjump_20261212/filter_F158_n213
+D = Path(os.environ.get('FIG_DIR', 's3-nexus/01084/mosaics_selfcal/filter_F158_n185'))
+MOS = next(D.glob('filter_F158_n*_bin1.fits'))
 
 
 def do_bin(a):
@@ -165,8 +166,8 @@ p.add_argument('--fp-color', default='#4fc3f7'); p.add_argument('--fp-lw', type=
 p.add_argument('--fp-alpha', type=float, default=0.45); p.add_argument('--fp-ls', default='--')
 p.add_argument('--fp-labels', action='store_true', help='write SCA numbers')
 # cutout boxes: RA0 RA1 (h) Dec0 Dec1 (deg), read off patch1/2_figure.pdf ticks (±2")
-CUT = [(17 + 40/60 + 0.1/3600, 17 + 40/60 + 46.2/3600, 73 + 5/60 + 7/3600, 73 + 8/60 + 15/3600),
-       (17 + 33/60 + 15.8/3600, 17 + 34/60 + 18.6/3600, 72 + 57/60 + 8/3600, 73 + 0/60 + 30/3600)]
+CUT = [(17.680444, 17.664519, 73.080916, 73.148747),    # patch1_figure.png (Pixel Clarity, 2026-12-22)
+       (17.570630, 17.555584, 72.936806, 73.001356)]    # patch2_figure.png
 p.add_argument('--box', type=float, nargs=4, action='append', default=None,
                metavar=('RA0h', 'RA1h', 'DEC0', 'DEC1'), help='cutout box (repeat); default = patch1, patch2')
 p.add_argument('--box-color', default='#ffd54f'); p.add_argument('--box-lw', type=float, default=1.2)

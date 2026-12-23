@@ -9,7 +9,7 @@
 # Extra roman-mast-watch options go after the script name: sbatch slurm/mast_watch.sbatch --days 3
 # Memory: peak was 2.5 GB for a 2-day poll (job 94900); 12 GB leaves room.
 #SBATCH --job-name=mast-watch
-#SBATCH --partition=cpun-2xlg
+#SBATCH --partition=mem-med
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=12G
 #SBATCH --time=02:00:00

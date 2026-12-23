@@ -380,6 +380,7 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | MAST flags, `--exposures`, `--l2-dir` | Which exposures (as `roman-mast`) |
 | `--scas SPEC` | Use only these input SCAs (a quick test) |
 | `--group-by FIELDS`, `--dither-radius`, `--dither-max-roll`, `--groups`, `--allow-mixed-filter` | Grouping (default `dither`), see [above](#groups-which-exposures-go-together) |
+| `--mix-programs` | `--group-by dither` without the program in the key: one pointing seen by several programs is one group (labels lose the `prog…` prefix). A mixed group is written under the program with the most exposures; `PROGRAM` lists all. `--group-by filter` mixes programs anyway. See notes/mosaic_multiprogram_local_l2_2026-12-22.md |
 | `--list`, `--groups-json PATH`, `--max-rows N` | Show the groups and stop |
 | `--pixel-scale ARCSEC` | Output pixel (default 0.11). Coarser scales point-sample the inputs: fine for a look, not for photometry |
 | `--kernel interp\|drizzle` | How inputs land on the grid. `interp` (default): bilinear. `drizzle`: square-kernel drizzle (romancal's C code), for finer-than-native grids from sub-pixel dithers, e.g. `--pixel-scale 0.055`. Sky offsets, patterns, flats and registration are the same either way |
@@ -389,6 +390,7 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--near RA DEC --box WIDTH HEIGHT` | Crop to a WIDTH × HEIGHT arcmin rectangle centred on RA, DEC, along the grid axes (replaces `--radius`; works with `--grid-from` and `--write-grid`) |
 | `--weight ivar\|uniform` | One 1/median err² weight per input SCA (default), or plain mean |
 | `--sky match\|keep\|overlap\|overlap-gain` | Common sky level (default), as calibrated, one offset per SCA fitted on the overlaps, or an offset and a gain per SCA ([below](#sky-levels-on-structured-backgrounds---sky-overlap)) |
+| `--sky-surface DEG`, `--sky-surface-per exposure\|sca` | With `--sky overlap[-gain]`: besides one offset per SCA, fit a smooth polynomial (degree DEG, no constant) jointly from the overlaps and subtract it. `exposure` (default): one surface per exposure over the grid (scattered light, zodi). `sca`: one surface per detector in its own frame, shared by all its exposures (SCA-shaped blocks with gradients inside); needs dithers that put different SCAs on the same sky (1089: one SCA pitch). Coefficients → `sky_surface` in `mosaic_inputs.csv`. One job only (no `--split`, `--sky-solve-only`, `--outlier-reject`). Default off |
 | `--sky-solve-only`, `--sky-offsets CSV\|DIR` | Two-pass `--sky overlap` without its scratch: pass 1 solves the offsets only, pass 2 applies them with `--sky keep` (also with `--split-stage`), see [below](#two-pass-sky---sky-solve-only---sky-offsets) |
 | `--feather PX` | Taper each input SCA's weight from 0 at its (trimmed) edge to full at PX px in (default 0 = off) |
 | `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
@@ -994,6 +996,9 @@ roman-hips --rgb <F062 dir> <F129 dir> <F213 dir>
 
 # A colour HiPS with the colours set in Pixel Clarity (any number of filters)
 roman-hips --color-json mosaic_color.json <folder holding the mosaics>
+
+# MAST/romancal skycell coadds (*_coadd.asdf, searched recursively); --out-dir is required
+roman-hips <folder of skycells> --out-dir <hips folder>
 
 # Look at it: Aladin Lite in the browser (tiles need http, not file://)
 cd <out-dir>/<label>/<label>_hips && python -m http.server   # → http://localhost:8000/

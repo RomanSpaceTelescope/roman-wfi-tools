@@ -1,0 +1,30 @@
+% Money table: ice correction of PID 1084 epoch photometry (and the PID 1043 check).
+% Numbers from notes/figures/ice1084_v5/money_ice1084_{epochs,parts}.csv and notes/figures/ice_v5_1043/money_rms.csv
+% (notes/ice_v5_1043_flatfix_2026-12-21.md). Needs \usepackage{booktabs}.
+\begin{table*}
+\centering
+\caption{Ice correction of the PID 1084 epoch photometry. Each input image is first multiplied by the
+\texttt{ice\_norm} of its CRDS flat, then divided by the SED-weighted response of the car-190 ice model v5.1-rcs,
+averaged over the inputs of each mosaic with the mosaic weights. Star statistics use unsaturated stars
+($19<m<22.5$, $\geq 3$ epochs). $\Delta m$ is each epoch minus the star's median over epochs, then the median over
+stars, so one epoch is at zero by construction. The rms and the largest $|\Delta m|$ are taken over the epochs.
+The last three columns are the correction applied at plan 13 (2026-12-01) to the median source, in mmag added
+to the magnitude.}
+\label{tab:ice_money}
+\begin{tabular}{lrrrrrrrrrr}
+\toprule
+ & & & \multicolumn{2}{c}{rms over epochs} & \multicolumn{2}{c}{max $|\Delta m|$} & \multicolumn{2}{c}{plan 13 $\Delta m$} & \multicolumn{2}{c}{plan 13 correction} \\
+\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}\cmidrule(lr){10-11}
+Band & $N_\star$ & $N_\mathrm{ep}$ & before & after & before & after & before & after & flat & ice \\
+ & & & \multicolumn{8}{c}{[mmag]} & \\
+\midrule
+F129 & 1026 & 4 & 25.4 & 0.6 & 49.7 & 1.2 & $+49.7$ & $0.0$ & $-42.6$ & $+2.8$ \\
+F158 & 1628 & 9 & 11.2 & 1.2 & 32.4 & 3.6 & $+32.4$ & $0.0$ & $-40.7$ & $-2.4$ \\
+F184 & 1376 & 8 &  8.8 & 0.3 & 23.3 & 0.7 & $-23.3$ & $0.0$ & $+19.0$ & $-3.5$ \\
+\midrule
+\multicolumn{11}{l}{\textit{Method check on PID 1043} (single exposures, BOSZ SEDs, 19.0\,M detections, 8 filters; field rms over epochs, \%)} \\
+\multicolumn{3}{l}{to 2026-11-18}    & 0.64--3.14 & 0.05--0.21 & \multicolumn{6}{l}{(v4: 0.07--0.46)} \\
+\multicolumn{3}{l}{after 2026-11-18} & 0.22--0.73 & 0.04--0.33 & \multicolumn{6}{l}{(v4: 0.77--5.08)} \\
+\bottomrule
+\end{tabular}
+\end{table*}

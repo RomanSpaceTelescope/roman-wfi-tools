@@ -206,6 +206,7 @@ class _Input:
     center: tuple           # (ra, dec) of the SCA centre
     origin: tuple = (0, 0)  # (x0, y0) of data[0, 0] in SCA pixels (crops)
     stripes: Optional[dict] = None  # roman_destripe info when destriped
+    sat_stars: Optional[np.ndarray] = None  # (n, 3) x, y (SCA px), n_sat; see SAT_STARS_MIN
 
 
 def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None,
@@ -307,9 +308,47 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None,
         calver, ctx = l2_cal_info(dm)
         header['CALVER'] = (calver[:60], 'L2 meta.calibration_software_version')
         header['CRDSCTX'] = (ctx.replace('crds://', '')[:60], 'L2 meta.ref_file.crds.context')
+        try:
+            header['FLATREF'] = (os.path.basename(str(dm.meta.ref_file.flat))[:60],
+                                 'L2 meta.ref_file.flat')
+        except (AttributeError, KeyError, TypeError):
+            pass
     return _Input(exp=exp, sca=sca, data=data, mask=mask,
                   jump=jump.astype(np.uint8), var=var, weight=weight, gwcs=gw, header=header, center=_dm_center(dm),
-                  stripes=stripes)
+                  stripes=stripes,
+                  sat_stars=None if SAT_STARS_MIN is None else _sat_stars(dq, SAT_STARS_MIN))
+
+
+# Set by roman-mosaic --sky-mask-stars: groups of at least this many SATURATED
+# (DQ 2) pixels are listed on each input as `sat_stars` (None: not listed).
+SAT_STARS_MIN = None
+
+
+def _sat_stars(dq, min_sat):
+    """(n, 3) array of x, y (centroid, SCA px) and pixel count of every
+    8-connected group of SATURATED pixels with at least `min_sat` pixels."""
+    from scipy import ndimage
+    sat = (np.asarray(dq) & 2) != 0
+    if not sat.any():
+        return np.zeros((0, 3))
+    lab, n = ndimage.label(sat, structure=np.ones((3, 3), bool))
+    cnt = np.bincount(lab.ravel())
+    keep = np.nonzero(cnt[1:] >= min_sat)[0] + 1
+    if not keep.size:
+        return np.zeros((0, 3))
+    cy, cx = np.array(ndimage.center_of_mass(sat, lab, keep)).T
+    return np.column_stack([cx, cy, cnt[keep]]).astype(float)
+
+
+def _clean_sat_stars(clean, fname, min_sat):
+    """`_sat_stars` from a `roman_clean.Cleaner`'s rows for one file."""
+    name = os.path.basename(str(fname))
+    with clean._lock:
+        rows = [r for r in clean.stars if r.get('file') == name
+                and r.get('kind') == 'star' and r.get('n_sat', 0) >= min_sat]
+    if not rows:
+        return np.zeros((0, 3))
+    return np.array([[r['x'], r['y'], r['n_sat']] for r in rows], float)
 
 
 # Set by roman-mosaic --dumo: used when a caller passes dumo=None.
@@ -345,11 +384,16 @@ def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
         if dm is None:
             return None
         try:
-            return _reduce_dm(dm, exp, sca, weight_mode, sip_degree,
-                              destripe=destripe,
-                              pattern=(pattern or {}).get(sca),
-                              flat=flat(sca) if flat is not None else None,
-                              dumo=dumo)
+            inp = _reduce_dm(dm, exp, sca, weight_mode, sip_degree,
+                             destripe=destripe,
+                             pattern=(pattern or {}).get(sca),
+                             flat=flat(sca) if flat is not None else None,
+                             dumo=dumo)
+            if SAT_STARS_MIN is not None and clean is not None and inp is not None:
+                # --clean filled the cores and cleared their SATURATED bits:
+                # take the cleaner's own list (n_sat counted before filling).
+                inp.sat_stars = _clean_sat_stars(clean, fname, SAT_STARS_MIN)
+            return inp
         except Exception as e:
             _log(f"  SCA {sca:02d} of {exp.visit_id}/{exp.exposure}: "
                  f"could not read ({type(e).__name__}: {e}); skipped")

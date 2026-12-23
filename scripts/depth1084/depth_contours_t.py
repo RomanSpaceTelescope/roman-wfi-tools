@@ -23,16 +23,24 @@ ap = argparse.ArgumentParser()
 for k in ("exptime", "blocks", "apcorr", "filter", "out"):
     ap.add_argument(k)
 ap.add_argument("--t0", type=float, default=294.11)
+ap.add_argument("--law", default=None, help="M1H,SLOPE: depth = M1H + SLOPE log10(t / 1 h) instead of fitting BLOCKS_CSV "
+                "(paper_depth_table_v2.csv, notes/depth1084_paper_depths_2026-12-17.md v2); BLOCKS_CSV/APCORR_JSON then unused")
 a = ap.parse_args(); os.makedirs(a.out, exist_ok=True)
 COL = ["red", "orange", "yellow", "green", "cyan", "blue", "magenta", "white"]
 
-b = pd.read_csv(a.blocks); apc = json.load(open(a.apcorr))["apcorr_r3_over_r10"]
-b = b[(b.nexp >= 1) & np.isfinite(b.depth5_ab) & (b.ap_sigma > 0)]
-bs, a0 = np.polyfit(np.log10(b.nexp), np.log10(b.ap_sigma), 1, w=np.sqrt(b.nexp))
-pix_sr = (0.11 / 206265.) ** 2
-def d5(n):
-    with np.errstate(all="ignore"):
-        return -2.5 * np.log10(5 * 10 ** (a0 + bs * np.log10(n)) * pix_sr * 1e6 / apc / 3631.)
+if a.law:
+    m1h, slope = map(float, a.law.split(",")); b = None; bs, a0 = -slope / 2.5, m1h
+    def d5(n):
+        with np.errstate(all="ignore"):
+            return m1h + slope * np.log10(n * a.t0 / 3600.)
+else:
+    b = pd.read_csv(a.blocks); apc = json.load(open(a.apcorr))["apcorr_r3_over_r10"]
+    b = b[(b.nexp >= 1) & np.isfinite(b.depth5_ab) & (b.ap_sigma > 0)]
+    bs, a0 = np.polyfit(np.log10(b.nexp), np.log10(b.ap_sigma), 1, w=np.sqrt(b.nexp))
+    pix_sr = (0.11 / 206265.) ** 2
+    def d5(n):
+        with np.errstate(all="ignore"):
+            return -2.5 * np.log10(5 * 10 ** (a0 + bs * np.log10(n)) * pix_sr * 1e6 / apc / 3631.)
 
 h = fits.open(a.exptime); t = np.nan_to_num(h[0].data.astype(np.float32)); wcs = WCS(h[0].header).celestial
 binpx = abs(wcs.proj_plane_pixel_scales()[0].to_value("arcsec"))
@@ -78,8 +86,8 @@ plt.colorbar(im, ax=ax[0], label="5σ AB depth (mag)"); ax[0].set_title(f"{a.fil
 ax[0].set_xticks([]); ax[0].set_yticks([])
 m = np.array([float(k) for k in area]); ax[1].plot(m, list(area.values()), "k-o", ms=3)
 ax[1].set_yscale("log"); ax[1].set_xlabel("5σ AB depth m"); ax[1].set_ylabel("area deeper than m (deg²)"); ax[1].grid(alpha=.3)
-ax[2].scatter(b.nexp, b.depth5_ab, s=5, alpha=.4, label="measured blocks (deep box)")
-nn = np.logspace(0, np.log10(max(neff.max(), b.nexp.max())), 60); ax[2].plot(nn, d5(nn), "r", label=f"model σ∝N^{bs:.2f}")
+if b is not None: ax[2].scatter(b.nexp, b.depth5_ab, s=5, alpha=.4, label="measured blocks (deep box)")
+nn = np.logspace(0, np.log10(max(neff.max(), b.nexp.max() if b is not None else 1)), 60); ax[2].plot(nn, d5(nn), "r", label=f"model σ∝N^{bs:.2f}")
 ax[2].invert_yaxis(); ax[2].set_xscale("log"); ax[2].set_xlabel(f"N_eff = t / {a.t0:.0f} s"); ax[2].set_ylabel("5σ AB"); ax[2].legend()
 fig.tight_layout(); fig.savefig(f"{a.out}/depth_{a.filter}_money.png", dpi=110)
 print(f"  deepest {np.nanmax(D):.2f}, area {np.isfinite(D).sum()*parea:.2f} deg2")

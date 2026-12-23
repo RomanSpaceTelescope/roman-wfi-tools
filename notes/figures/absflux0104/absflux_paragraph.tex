@@ -1,0 +1,20 @@
+% Absolute flux validation with the PID 1009 CALSPEC standards (romancal 1.2.0 / CRDS roman_0104).
+% Source: notes/absflux_1009_roman0104_2026-12-22.md
+We validated the absolute flux scale of the WFI imaging with the six CALSPEC standards observed in
+PID~1009 (four hot DA white dwarfs, WD\,1057+719, WD\,1657+343, WDFS\,0458$-$56 and WDFS\,1557+55, and two
+solar-type stars, NGC\,2506-G31 and SNAP-2), using the MAST reprocessing with \texttt{romancal}~1.2.0 and
+CRDS context \texttt{roman\_0104}. Each of the 2671 exposures was photometered on the one detector holding the
+standard, with no additional zero-point correction, and the PSF magnitudes were compared with synthetic AB
+magnitudes computed from the CALSPEC model spectra and the per-detector system throughputs. Because the CRDS flats carry
+a filter-dependent, focal-plane-wide ice renormalisation that changes between flat deliveries (by up to 8.8\,\% in F062
+between 29 and 31 October), we divided it out and instead brought every exposure to a common epoch (29 October) with
+the \texttt{v5.1-rcs} ice response model, evaluated at each star's pixel and weighted by its own spectrum. The time
+dependence predicted between epochs is below 1.3\,\% in every band. The ratio of measured to synthetic flux, taken as the median over the 18
+detectors, is 0.980, 0.987, 0.994, 0.999, 0.988, 1.001, 0.998 and 0.979 in F062, F087, F106, F129, F146, F158,
+F184 and F213. The detector-to-detector scatter is 0.3--0.9\,\% (robust rms). The previous calibration
+(\texttt{romancal}~1.0.3, \texttt{roman\_0077}) gave fluxes 8--15\,\% too high, with a 7\,\% detector-to-detector
+pattern. Between 1.0 and 1.9\,$\mu$m (F106, F129, F158 and F184), all six standards agree with CALSPEC to within 10\,mmag. The
+largest residuals depend on colour. In F062 the white dwarfs read 29\,mmag fainter than the solar-type stars, and in F213 they read
+14\,mmag fainter. Recomputing the synthetic magnitudes with effective areas built from the ground-test (TVAC2) bandpasses and the
+flight quantum efficiency removes the smaller colour term seen in F146, but not those in F062 and F213. This points to the
+blue cut-on of F062, and the red end of F213, as the remaining limits of the throughput model.
