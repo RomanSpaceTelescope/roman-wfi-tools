@@ -28,6 +28,7 @@ roman_destripe.py     row destriping for --stack-destripe / roman-mosaic --destr
 roman_mosaic.py       roman-mosaic: gap-filled sky mosaics; --from-tiles re-render
 roman_zoom.py         roman-zoom: browser tile pyramid, MBTiles, pyramidal BigTIFF
 roman_hips.py         roman-hips: roman-mosaic folders → HiPS (HEALPix tiles for Aladin, Pixel Clarity)
+roman_remove_stars.py roman-remove-stars: copies of mosaic folders without the stars
 roman_color.py        roman-color: RGB / grayscale of one SCA or the focal plane
 roman_metadata.py     roman-metadata: meta tree → CSV
 roman_view_sca.py     roman-view-sca: one SCA in DS9 / matplotlib, from MAST, S3 or a file

@@ -37,6 +37,7 @@ tool on master.
 | [ssc-spec.md](reference/ssc-spec.md) | `roman-ssc-spec`: list, plot, export SSC prism `*_spec.asdf` spectra (flux, wav, edges, cutout box) |
 | [epsf-library.md](reference/epsf-library.md) | `roman-epsf-lib`, `roman-epsf-lib-batch`, `roman-phot --epsf-lib` |
 | [psf-grating.md](reference/psf-grating.md) | `roman-psf-grating` (grating spectra in saturated-star wings) |
+| [remove-stars.md](reference/remove-stars.md) | `roman-remove-stars` (copies of mosaics without the stars, to set colours on) |
 | [halo.md](reference/halo.md) | `roman-halo` (remove saturated-star halos down to the background) |
 | [clean.md](reference/clean.md) | `--clean` / `roman-clean` (mask bad pixels and fill saturated star cores for display) |
 | [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-zoo-trainer`, `roman-phot-batch` |
