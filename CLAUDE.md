@@ -63,6 +63,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 
 **Bright-star wings** (`psf-grating.md`, `grating-spec.md`, `halo.md`)
 - `roman_psf_grating.py`, `roman_grating_spec.py` — grating streaks in saturated wings; one star's grating spectrum vs a template.
+- `roman_remove_stars.py` — `roman-remove-stars`: starless copies of mosaic folders (`remove-stars.md`).
 - `roman_halo.py` — remove saturated-star halos and spikes.
 - `roman_halo_level.py` — `roman-mosaic --halo-level`: no detector-shaped blocks round very bright stars (`stacks-and-mosaics.md`).
 

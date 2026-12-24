@@ -42,6 +42,12 @@ Open the `<label>_hips` folders in Pixel Clarity in RGB mode. Give each
 filter a colour, limits and a stretch. Use the colour-mix, contrast, bias
 and saturation controls until it looks right.
 
+**Stars in the way?** `roman-remove-stars <folder holding the mosaics>` writes
+`<folder>_nostars/` with the same labels, tiles and HiPS, but without the
+stars ([remove-stars.md](../reference/remove-stars.md)). Set the colours on
+those HiPS, export them, and use the file on the original mosaics: the folder
+names match, so step 4 needs no change.
+
 ## 3. Export the colour settings
 
 Use Pixel Clarity's colour export. You get a JSON file like
