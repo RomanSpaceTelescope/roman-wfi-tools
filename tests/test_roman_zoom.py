@@ -175,3 +175,137 @@ def test_export_no_overlay(tmp_path):
     html = open(out['html']).read()
     assert '"overlay": null' in html
     assert not os.path.exists(os.path.join(zdir, 'aladin_overlay.js'))   # stale file removed
+
+
+# ---------------------------------------------------------------------------
+# --turn / --north-up
+# ---------------------------------------------------------------------------
+
+class _Src:
+    """A picture with a WCS, as the roman-zoom inputs give it."""
+    bands = 1
+    name, title, out_dir = 'pic', 'pic', '.'
+
+    def __init__(self, img, wcs=None):
+        self.img, self.wcs = img, wcs
+        self.height, self.width = img.shape[:2]
+        self.bands = 1 if img.ndim == 2 else 3
+
+    def read(self, r0, r1):
+        return self.img[r0:r1]
+
+    def to_grid(self):
+        return 0, self.height
+
+    def outlines(self):
+        return {1: ([0, self.width], [0, self.height])}
+
+    def colorbar(self):
+        return None
+
+
+def _stars(w, n, uv):
+    """n x n picture, sky 60, with a Gaussian star at every (u, v)."""
+    r, c = np.mgrid[0:n, 0:n] + 0.5
+    img = np.full((n, n), 60.0)
+    for u, v in uv:
+        img += 180 * np.exp(-((c - u) ** 2 + (r - v) ** 2) / (2 * 2.0 ** 2))
+    return np.clip(img + 0.5, 0, 255).astype(np.uint8)
+
+
+def _centroid(img, s, t, h=8):
+    r0, c0 = int(t) - h, int(s) - h
+    a = img[r0:r0 + 2 * h + 1, c0:c0 + 2 * h + 1].astype(float) - 60
+    r, c = np.mgrid[0:a.shape[0], 0:a.shape[1]] + 0.5
+    return c0 + (a * c).sum() / a.sum(), r0 + (a * r).sum() / a.sum()
+
+
+@pytest.mark.parametrize('bands', [1, 3])
+@pytest.mark.parametrize('k', [1, 2, 3])
+def test_quarter_turns_copy_pixels(k, bands):
+    rng = np.random.default_rng(1)
+    img = rng.integers(30, 255, (1100, 1300) + ((3,) if bands == 3 else ()),
+                       dtype=np.uint8)
+    t = Z.TurnedSource(_Src(img), turn=90 * k)
+    got = np.concatenate([t.read(0, 700), t.read(700, t.height)])
+    assert np.array_equal(got, np.rot90(img, k))        # counterclockwise
+
+
+@pytest.mark.parametrize('turn, north_up', [(33.0, None), (0.0, 'icrs'),
+                                            (-25.0, 'icrs'), (0.0, 'galactic'),
+                                            (0.0, 'ecliptic')])
+@pytest.mark.parametrize('sip, mirror', [(False, False), (True, False), (True, True)])
+def test_turned_stars_keep_their_sky(sip, mirror, turn, north_up):
+    n = 1000
+    w = _wcs(sip=sip, n=n, mirror=mirror)
+    uv = [(150.3, 200.7), (800.2, 130.4), (480.9, 520.1), (250.5, 850.6)]
+    src = _Src(_stars(w, n, uv), w)
+    t = Z.TurnedSource(src, turn=turn, north_up=north_up)
+    img = t.read(0, t.height)
+    a, b, c, d, e, f = t.native()
+    for u, v in uv:
+        ra, dec = w.all_pix2world([u - 0.5], [n - 0.5 - v], 0)
+        x, y = t.wcs.all_world2pix(ra, dec, 0)
+        s, tt = float(x[0]) + 0.5, t.height - 0.5 - float(y[0])
+        cs, ct = _centroid(img, s, tt)
+        assert np.hypot(cs - s, ct - tt) < 0.02
+        # the read-out still gives the pixel of the file
+        assert np.allclose([a * s + b * tt + c, d * s + e * tt + f],
+                           [u - 0.5, n - 0.5 - v], atol=1e-3)
+    if north_up:
+        nn, ee = Z.sky_axes(t.wcs, 0, t.height, t.width / 2, t.height / 2, north_up)
+        ang = np.degrees(np.arctan2(-nn[0], -nn[1]))    # ccw from up
+        assert abs((ang - turn + 180) % 360 - 180) < 0.2
+        assert nn[0] * ee[1] - nn[1] * ee[0] < 0        # east left of north
+
+
+def test_turned_canvas_is_tight_and_blank_outside():
+    img = np.full((600, 600), Z.BG, np.uint8)
+    img[100:500, 250:350] = 200                        # a 100 x 400 bar
+    t = Z.TurnedSource(_Src(img), turn=45)
+    side = (100 + 400) / np.sqrt(2)
+    assert abs(t.width - side) <= 2 and abs(t.height - side) <= 2
+    out = t.read(0, t.height)
+    assert out[0, 0] == Z.BG and out[t.height // 2, t.width // 2] == 200
+    assert abs((out > 113).sum() - 100 * 400) < 150
+
+
+def test_north_up_needs_a_wcs():
+    img = np.full((50, 50), 99, np.uint8)
+    with pytest.raises(ValueError, match='--turn'):
+        Z.TurnedSource(_Src(img), north_up='icrs')
+    with pytest.raises(ValueError, match='choose from'):
+        Z.TurnedSource(_Src(img, _wcs()), north_up='horizon')
+
+
+def test_export_turned(tmp_path):
+    p = str(tmp_path / 'im.fits')
+    _fits(p)
+    out = Z.export(p, formats=('html',), out_dir=str(tmp_path), north_up='icrs',
+                    turn=10)
+    assert out['html'].endswith('im_northup_turn10_zoom/index.html')
+    html = open(out['html']).read()
+    cfg = json.loads(re.search(r'const C = (\{.*?\});\n', html).group(1))
+    assert len(cfg['native']) == 6 and 'north up' in cfg['title']
+    plain = open(Z.export(p, formats=('html',), out_dir=str(tmp_path))['html']).read()
+    assert '"native": null' in plain
+
+
+@pytest.mark.parametrize('off', [(0, 0), (-8000, -60000), (9000, 300)])
+def test_rgb_shift_of_a_cropped_mosaic(tmp_path, off):
+    """`roman-mosaic --near` cuts the grid but keeps the first exposure's
+    outlines, whose middle can then lie far outside: the offset between the
+    filters is measured in the picture all the same."""
+    from test_roman_pixclarity import make_mosaic, sky, tan_wcs
+    w = tan_wcs(400, 400)
+    dirs = []
+    for ch, (dy, dx) in (('F062', (0, 0)), ('F106', (0, 0)), ('F184', (3, -2))):
+        img = np.roll(sky(w, 400, 400, seed=1), (dy, dx), (0, 1))
+        dirs.append(make_mosaic(str(tmp_path), f'filter_{ch}', ch, img, w))
+    p = os.path.join(dirs[0], 'mosaic_footprint.csv')
+    rows = [r.split(',') for r in open(p).read().split()[1:]]
+    with open(p, 'w') as f:
+        f.write('sca,x,y\n' + ''.join(
+            f'{s},{float(x) + off[0]},{float(y) + off[1]}\n' for s, x, y in rows))
+    src = Z.RGBMosaicSource(*dirs)
+    assert src.shifts == {'blue': (0, 0), 'green': (0, 0), 'red': (-3, 2)}

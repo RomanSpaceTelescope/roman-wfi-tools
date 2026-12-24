@@ -827,6 +827,10 @@ roman-zoom <out-dir>/<label> --clip-to-scas
 roman-zoom stack/sca_04.fits
 roman-zoom rgb_full.png
 
+# North up instead of along the detectors; or as turned in Pixel Clarity
+roman-zoom <out-dir>/<label> --north-up
+roman-zoom <out-dir>/<label> --north-up --turn 25
+
 # The same from roman-mosaic, plus the PNG
 roman-mosaic --from-tiles <out-dir>/<label> --zoom
 
@@ -847,6 +851,8 @@ roman-zoom <out-dir>/<label> --work-dir --dest s3://<bucket>/zoom/
 | `--out-dir DIR` | Where the products go (default: next to the input; inside the folder for a mosaic) |
 | `--name NAME` | Product name (one PATH only; default from the input, region and display settings) |
 | `--near RA DEC`, `--radius ARCMIN`, `--clip-to-scas` | Mosaics only: a box, or only the first exposure's SCA outlines |
+| `--north-up [icrs\|galactic\|ecliptic]` | Turn the picture so north (RA/Dec by default) is up and east is left, see [below](#turning-the-picture---north-up---turn) |
+| `--turn DEG` | Turn the picture counterclockwise by DEG, after `--north-up` |
 | `--hdu HDU` | FITS: which HDU (default: the first 2-D image) |
 | `--tile-format jpg\|png`, `--quality Q`, `--zoom-workers N` | JPEG (default, quality 90) or lossless PNG tiles (~2× bigger); encoding threads (default 4) |
 | `--aladin-overlay PX` | html: the picture as a layer in the Aladin panel, binned 2×, 4×, ... to at most PX pixels a side (default 2048: one SCA at 0.22"/px, ~2 MB; a full-field mosaic at 1.8"/px). One extra file, `aladin_overlay.js`, loaded only when the panel opens. `0`: no layer. Also on `roman-mosaic --zoom` |
@@ -860,6 +866,37 @@ pixel under the cursor (TAN + SIP, as astropy), goes to a typed position
 (degrees or hh:mm:ss ±dd:mm:ss), draws the first exposure's SCA outlines
 (mosaics), and has the colorbar and N/E compass. The address bar keeps the
 view, so a link can point at one star.
+
+### Turning the picture (`--north-up`, `--turn`)
+
+A mosaic lies along the detectors, so its picture does too. `--north-up`
+turns it to the sky, and `--turn DEG` turns it by any angle. Both work for
+mosaics, FITS images, `--rgb` and `--color-json`, and for every format.
+`--turn` alone also works for a PNG or JPEG.
+
+| You want | Use |
+| --- | --- |
+| North up, east left | `--north-up` |
+| Galactic (or ecliptic) north up | `--north-up galactic` |
+| The view you have in Pixel Clarity on a HiPS | `--north-up --turn DEG`, DEG = the angle in Pixel Clarity's turn button (a HiPS starts north up there) |
+| The mosaic on its side | `--turn 90` (also 180, 270) |
+
+- The angle is counterclockwise on screen. A turned mosaic is written to its
+  own folder (`<name>_northup_turn25_zoom/`), next to the one that is not
+  turned.
+- RA/Dec under the cursor, go-to, SCA outlines, the compass, "What is
+  this?", the Aladin panel and the TIFF's WCS follow the turn. `x`, `y`
+  under the cursor are still the pixels of the mosaic or FITS file.
+- "North" is north at the centre of the picture (with `--near`, at that
+  position). Across a wide field north turns a little, by up to about half
+  the RA width × sin(dec).
+- The finished picture is resampled once, with a cubic spline, so the colours
+  and limits are the same as without the turn. Turns by 90, 180 and 270
+  degrees copy the pixels.
+- With `--near`, the turned box has the size you asked for and is filled to
+  its corners, as far as the mosaic goes.
+- Aladin Lite can turn a HiPS on screen, so HiPS folders need no option for
+  this. A HiPS is fixed to the sky; its angle is up to the viewer.
 
 ### "What is this?" (right-click)
 
@@ -971,6 +1008,9 @@ notes/roman_zoom_gaia_ned_aladin_layer_2026-11-16.md.*
   inputs are loaded whole (about 2× their 8-bit size; 1.5 GB for a 500 Mpx
   RGB).
 - SCA outlines need `mosaic_footprint.csv`.
+- `--north-up` and `--turn` hold the whole picture at full resolution
+  (0.5 GB for a full field, 1.5 GB in colour; above that in TMPDIR). The
+  turned canvas can be up to twice as large, mostly empty corners.
 - Above 1.5 GB the half-resolution level goes to a file in TMPDIR (3 GB
   gray, 9 GB RGB for a 12 Gpx mosaic); `--format tiff` still loads each
   level whole.

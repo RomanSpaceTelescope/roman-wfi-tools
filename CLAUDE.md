@@ -43,7 +43,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 - `roman_stack.py`, `roman_drizzle.py`, `roman_destripe.py` — reprojected stacks, sub-pixel drizzle, row destriping.
 - `roman_mosaic.py` — `roman-mosaic`: gap-filled sky mosaics per group (memmaps, sky matching, zp correction, split SLURM stages, `--from-tiles`).
 - `roman_stack_depth.py` — `roman-stack-depth`: does stacking reach √N depth?
-- `roman_zoom.py`, `roman_hips.py` — browser tile pyramid / MBTiles / BigTIFF; HiPS for Aladin. `roman-zoom --color-json J --usm 15 --format png,html` = Pixel Clarity colours + unsharp mask + full-res PNG (notes/color_zoom_png_usm_1089_2026-12-16.md).
+- `roman_zoom.py`, `roman_hips.py` — browser tile pyramid / MBTiles / BigTIFF; HiPS for Aladin. `roman-zoom --color-json J --usm 15 --format png,html` = Pixel Clarity colours + unsharp mask + full-res PNG (notes/color_zoom_png_usm_1089_2026-12-16.md). `--north-up [icrs|galactic|ecliptic] --turn DEG` turns the picture.
 - `roman_pixclarity.py` — Pixel Clarity colour-settings JSON for `roman-zoom` / `roman-hips --color-json` (any number of filters).
 - `roman_color.py` — `roman-color`: RGB / grayscale of one SCA, the focal plane, stacks or mosaics.
 - `roman_clean.py` — `--clean` / `roman-clean`: display-only bad-pixel masking and saturated-core fill.
